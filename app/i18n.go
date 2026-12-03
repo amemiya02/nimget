@@ -14,6 +14,32 @@ var zhCN = map[string]string{
 	"Resume all":        "全部继续",
 	"Quit NimGet":       "退出 NimGet",
 	"Download complete": "下载完成",
+	// The macOS menu bar and notification actions, in Apple's own wording.
+	"About NimGet":       "关于 NimGet",
+	"Settings…":          "设置…",
+	"Services":           "服务",
+	"Hide NimGet":        "隐藏 NimGet",
+	"Hide Others":        "隐藏其他",
+	"Show All":           "全部显示",
+	"File":               "文件",
+	"New Download…":      "新建下载…",
+	"Close Window":       "关闭窗口",
+	"Edit":               "编辑",
+	"Undo":               "撤销",
+	"Redo":               "重做",
+	"Cut":                "剪切",
+	"Copy":               "拷贝",
+	"Paste":              "粘贴",
+	"Delete":             "删除",
+	"Select All":         "全选",
+	"Window":             "窗口",
+	"Minimize":           "最小化",
+	"Zoom":               "缩放",
+	"Bring All to Front": "前置全部窗口",
+	"Help":               "帮助",
+	"NimGet Help":        "NimGet 帮助",
+	"Open":               "打开",
+	"Show in Finder":     "在访达中显示",
 	"Enter a magnet link with a complete BitTorrent v1 or v2 info hash.":  "请输入包含完整 BitTorrent v1 或 v2 信息哈希的磁力链接。",
 	"Use a magnet link with valid HTTP, HTTPS, or UDP tracker addresses.": "请使用包含有效 HTTP、HTTPS 或 UDP Tracker 地址的磁力链接。",
 	"Choose a save folder NimGet can use for this magnet download.":       "请为此磁力下载选择 NimGet 可使用的保存文件夹。",
@@ -32,11 +58,22 @@ func normalizeLocale(tag string) string {
 	return "en"
 }
 
+// macEN holds the English strings that macOS writes in title case.
+var macEN = map[string]string{
+	"Show NimGet":       "Open NimGet",
+	"Pause all":         "Pause All",
+	"Resume all":        "Resume All",
+	"Download complete": "Download Complete",
+	"Download failed":   "Download Failed",
+}
+
 func (d *Desktop) tr(s string) string {
 	if lang, _ := d.locale.Load().(string); lang == "zh-CN" {
 		if t, ok := zhCN[s]; ok {
 			return t
 		}
+	} else if t, ok := macEN[s]; ok && isMac {
+		return t
 	}
 	return s
 }
@@ -48,10 +85,14 @@ type trayItem struct {
 }
 
 // SetLocale tells the backend the language the frontend resolved, so the tray
-// menu and notifications match it.
+// menu, the macOS menu bar, and notifications match it.
 func (d *Desktop) SetLocale(tag string) {
 	d.locale.Store(normalizeLocale(tag))
 	for _, t := range d.tray {
 		t.item.SetLabel(d.tr(t.label))
+	}
+	if isMac && d.app != nil {
+		d.app.Menu.SetApplicationMenu(d.appMenu())
+		go d.registerNotificationActions()
 	}
 }

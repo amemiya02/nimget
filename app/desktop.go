@@ -489,9 +489,11 @@ func (d *Desktop) notifyLoop() {
 			}
 			authorized = true
 		}
-		err := notifier.SendNotification(notifications.NotificationOptions{
-			ID: item.ID + "-" + string(item.Status), Title: title, Body: filepath.Base(item.Destination),
-		})
+		opts, send := d.notification(item, title), notifier.SendNotification
+		if opts.CategoryID != "" {
+			send = notifier.SendNotificationWithActions
+		}
+		err := send(opts)
 		if err != nil {
 			d.log.Warn("send notification", "err", err)
 		}

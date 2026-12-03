@@ -11,6 +11,8 @@ Run on macOS and Windows after changes to `app/`, using the startup steps in
 - [ ] Launching the app a second time focuses the first window instead of starting another.
 - [ ] Closing the window hides it; downloads continue. The tray (menu bar) icon shows it again.
 - [ ] Tray menu: Pause all, Resume all, and Quit work. Quit lets running downloads checkpoint; the next start resumes them.
+- [ ] macOS: the menu bar icon is a monochrome glyph that follows light and dark menu bars, and a click opens its menu. The menu bar has NimGet, File, Edit, Window, and Help; Settings… (⌘,) and New Download… (⌘N) open their dialogs, also when the window was closed.
+- [ ] macOS: a "Download Complete" notification offers Open and Show in Finder, and clicking the banner shows the file in Finder; clicking a "Download Failed" banner shows the window.
 - [ ] On macOS, clicking the Dock icon with the window hidden shows it.
 - [ ] On macOS the sidebar is translucent and the window can be dragged by the header and the sidebar top; buttons and the search box there still respond to clicks.
 - [ ] Settings → General → Language: English and 简体中文 switch every label, the tray menu, and notifications; "System" follows the OS language.

@@ -17,6 +17,11 @@ var assets embed.FS
 //go:embed icons/tray.png
 var trayIcon []byte
 
+// The macOS menu bar glyph, rendered from branding/tray-template.svg.
+//
+//go:embed icons/tray-template.png
+var trayTemplateIcon []byte
+
 // Set at link time: -X main.version=...
 var version = "dev"
 
@@ -60,22 +65,10 @@ func main() {
 		e.Cancel()
 	})
 
-	tray := app.SystemTray.New()
-	tray.SetIcon(trayIcon)
-	tray.SetTooltip("NimGet")
-	menu := app.NewMenu()
-	item := func(label string, fn func()) {
-		mi := menu.Add(label).OnClick(func(*application.Context) { fn() })
-		desk.tray = append(desk.tray, trayItem{item: mi, label: label})
+	desk.newTray()
+	if isMac {
+		app.Menu.SetApplicationMenu(desk.appMenu())
 	}
-	item("Show NimGet", desk.show)
-	menu.AddSeparator()
-	item("Pause all", func() { _ = desk.PauseAll() })
-	item("Resume all", func() { _ = desk.ResumeAll() })
-	menu.AddSeparator()
-	item("Quit NimGet", app.Quit)
-	tray.SetMenu(menu)
-	tray.OnClick(desk.show)
 	app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(*application.ApplicationEvent) { desk.show() })
 
 	if err := app.Run(); err != nil {

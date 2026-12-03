@@ -17,6 +17,7 @@ declare module "@wailsio/runtime" {
         interface CustomEvents {
             "clipboard": string;
             "download": download$0.Event;
+            "menu": string;
             "queue-done": string;
             "update": update$0.Release;
         }

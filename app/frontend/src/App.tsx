@@ -321,6 +321,12 @@ function Shell() {
   }, [missingFile, t]);
   const contextItem = context ? pageRows.find((item) => item.id === context.id) : undefined;
   const modalOpen = !!(adding || settingsOpen || updatesOpen || deleting || reauth || countdown || details || bulkConfirming || removalDetailsOpen || backupOpen || legacyImportID);
+  // The macOS menu bar's Settings… and New Download… items.
+  useEffect(() => Events.On("menu", (ev) => {
+    if (modalOpen) return;
+    if (ev.data === "settings") openSettings();
+    else setAdding({});
+  }), [modalOpen]);
   useEffect(() => {
     if (context && !contextItem) setContext(null);
   }, [context, contextItem]);

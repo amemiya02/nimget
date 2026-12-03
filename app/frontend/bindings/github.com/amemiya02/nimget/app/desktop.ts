@@ -255,7 +255,7 @@ export function SetAutostart(enabled: boolean): $CancellablePromise<void> {
 
 /**
  * SetLocale tells the backend the language the frontend resolved, so the tray
- * menu and notifications match it.
+ * menu, the macOS menu bar, and notifications match it.
  */
 export function SetLocale(tag: string): $CancellablePromise<void> {
     return $Call.ByID(2694459158, tag);
