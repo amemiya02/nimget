@@ -22,13 +22,7 @@ export default function Sparkline({ values }: { values: number[] }) {
   }
   return (
     <svg className="sparkline" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient id="spark-fill" x1="0" x2="0" y1="0" y2="1">
-          <stop offset="0" stopColor="var(--accent)" stopOpacity="0.3" />
-          <stop offset="1" stopColor="var(--accent)" stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      <path d={`${line} L${width},${height} L${pts[0][0]},${height} Z`} fill="url(#spark-fill)" />
+      <path d={`${line} L${width},${height} L${pts[0][0]},${height} Z`} className="area" />
       <path d={line} className="line" vectorEffect="non-scaling-stroke" />
     </svg>
   );

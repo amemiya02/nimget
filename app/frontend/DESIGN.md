@@ -9,7 +9,7 @@ covers only how NimGet looks and moves. Product facts live in the root `PRODUCT.
 The queue reads like a departures board: what is leaving now, what is waiting, and
 when each file arrives. Users glance at the window and leave, so every row answers
 the same questions in fixed columns: status, file, progress (with time left under
-the bar), and speed. Warm white and graphite carry everything; one teal accent
+the bar), and speed. Warm stone and graphite carry everything; one teal accent
 marks what is moving. Status colours appear only on status.
 
 ## Colour
@@ -20,17 +20,19 @@ choice). The extension uses the same values through `light-dark()`.
 
 | Token | Light | Dark | Job |
 |---|---|---|---|
-| `--bg` | `#fcfcfb` | `#161719` | content pane |
-| `--sidebar` | `#f4f4f2` | `#111214` | navigation rail |
-| `--surface` / `--raised` | `#ffffff` | `#1c1d20` / `#232428` | cards, dialogs, menus |
-| `--text` / `--text-2` / `--text-3` | `#17181a` / `#53565c` / `#6e7178` | `#ecedee` / `#a9acb2` / `#8b8e95` | primary, secondary, quiet text (all ≥ 4.5:1 on `--bg`) |
-| `--border` / `--border-strong` | `#e5e5e2` / `#d3d3cf` | `#2a2c30` / `#3a3c41` | hairlines, control outlines |
-| `--selected` / `--row-hover` | `#ecece9` / `#f4f4f2` | `#24262a` / `#1c1d20` | solid row states (actions sit on them) |
+| `--bg` | `#f9f8f6` | `#161719` | content pane |
+| `--sidebar` | `#f1efeb` | `#111214` | navigation rail |
+| `--surface` / `--raised` | `#fdfcfa` | `#1c1d20` / `#232428` | cards, dialogs, menus |
+| `--text` / `--text-2` / `--text-3` | `#1c1b18` / `#56534c` / `#68645c` | `#ecedee` / `#a9acb2` / `#8b8e95` | primary, secondary, quiet text (all ≥ 4.5:1 on `--bg` and `--selected`) |
+| `--border` / `--border-strong` | `#e5e2dc` / `#d3cfc7` | `#2a2c30` / `#3a3c41` | hairlines, control outlines |
+| `--selected` / `--row-hover` | `#ebe8e2` / `#f2f0ec` | `#24262a` / `#1c1d20` | solid row states (actions sit on them) |
 | `--accent` | `#0f7b6c` | `#4cbfaa` | primary buttons, progress, focus, running |
 | `--accent-text` / `--accent-soft` | `#0b6a5d` / `#e2f1ed` | `#6fd3c1` / teal 14% | running tag, speed figures |
 | `--green` / `--red` / `--amber` | `#2f6f37` / `#c42d2d` / `#965a00` | `#86d095` / `#ff8077` / `#f0b350` | completed, failed, high priority |
 
-Chrome is neutral; the accent never decorates. Native controls pick up the palette
+No surface is pure white or black. Chrome is neutral; the accent never decorates:
+icon tiles in empty states, dialogs, and the clipboard card stay neutral, and only
+status tones (failed, warning, done) tint theirs. Native controls pick up the palette
 through `accent-color`, `scrollbar-color`, `caret-color`, and `::selection`.
 
 ## Type
@@ -48,7 +50,8 @@ The extension uses the system stack to stay small.
 | Board figure (total speed) | 28px / 650, -0.03em |
 
 Every figure (bytes, speed, time, counts) uses `font-variant-numeric: tabular-nums`.
-Monospace only for URLs, cURL text, and the pairing code.
+Monospace (system `ui-monospace`) for URLs, cURL text, the pairing code, version
+strings, and the board's column labels (10.5px, uppercase, +0.06em).
 
 ## The board
 
@@ -57,8 +60,8 @@ Monospace only for URLs, cURL text, and the pairing code.
   `checkbox · status · file · progress/arrival · speed · size`; narrower, each row
   stacks name, bar, and a facts line. DOM order never changes, so each text exists
   once (tests rely on it) and `.row-facts` switches to `display: contents`.
-- Status is a small tag: filled dot for running, completed, and failed; a ring for
-  queued and paused.
+- Status is a small square-cornered tag (`--r-sm`): filled dot for running,
+  completed, and failed; a ring for queued and paused.
 - Progress is a native `<progress>` labelled by the file name, styled through
   `::-webkit-progress-value` / `::-moz-progress-bar`; unknown sizes use the
   indeterminate state, slowed under reduced motion.
@@ -67,7 +70,13 @@ Monospace only for URLs, cURL text, and the pairing code.
 
 ## Components
 
-- Buttons 32px, radius 7px; primary is teal, danger red; small 28px.
+- Radii: 5px (`--r-sm`), 7px (`--r`), 10px (`--r-lg`, dialogs, menus, cards). Nothing
+  rounder, except progress tracks and switches.
+- Hierarchy comes from hairlines and surface steps. Shadows only lift floating
+  layers (menus, toasts, dialogs) and stay tight. No backdrop blur in content; the
+  macOS window translucency behind the sidebar is the platform's, not ours.
+- Buttons 32px, radius 7px; primary is teal, danger red; small 28px. Pressing
+  drops a button 1px, with no transition.
 - Fields 34px with a teal focus ring (`0 0 0 3px --accent-ring`).
 - `<select>` opts into `appearance: base-select` where supported, with a themed
   picker; elsewhere a native select with a drawn chevron.

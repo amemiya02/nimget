@@ -1,14 +1,14 @@
-/* NimGet extension: the desktop app's Daylight palette in the popup and the
+/* NimGet extension: the desktop app's warm-stone palette in the popup and the
    website-session page. Native controls only, themed through tokens. */
 :root {
   color-scheme: light dark;
-  --bg: light-dark(#fcfcfb, #161719);
-  --surface: light-dark(#ffffff, #1c1d20);
-  --text: light-dark(#17181a, #ecedee);
-  --text-2: light-dark(#53565c, #a9acb2);
-  --border: light-dark(#e5e5e2, #2a2c30);
-  --border-strong: light-dark(#d3d3cf, #3a3c41);
-  --hover: light-dark(rgb(23 24 26 / 0.045), rgb(255 255 255 / 0.05));
+  --bg: light-dark(#f9f8f6, #161719);
+  --surface: light-dark(#fdfcfa, #1c1d20);
+  --text: light-dark(#1c1b18, #ecedee);
+  --text-2: light-dark(#56534c, #a9acb2);
+  --border: light-dark(#e5e2dc, #2a2c30);
+  --border-strong: light-dark(#d3cfc7, #3a3c41);
+  --hover: light-dark(rgb(28 27 24 / 0.045), rgb(255 255 255 / 0.05));
   --accent: light-dark(#0f7b6c, #4cbfaa);
   --accent-hover: light-dark(#0c6a5d, #67cdbb);
   --accent-text: light-dark(#0b6a5d, #6fd3c1);
@@ -55,7 +55,7 @@ h1 {
 #confirmation {
   margin-block-start: 14px;
   padding: 10px 12px 12px;
-  border-radius: 10px;
+  border-radius: 7px;
   background: var(--accent-soft);
 }
 
