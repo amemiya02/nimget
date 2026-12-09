@@ -1,6 +1,8 @@
+import { memo } from "react";
+
 /** Sparkline draws the recent total download speed as a smooth curve that
  * stretches to its box. */
-export default function Sparkline({ values }: { values: number[] }) {
+export default memo(function Sparkline({ values }: { values: number[] }) {
   const width = 100;
   const height = 36;
   // The curve starts at the first real sample, so a fresh start is not a long
@@ -26,4 +28,4 @@ export default function Sparkline({ values }: { values: number[] }) {
       <path d={line} className="line" vectorEffect="non-scaling-stroke" />
     </svg>
   );
-}
+});

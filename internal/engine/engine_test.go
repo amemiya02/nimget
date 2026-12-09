@@ -189,8 +189,8 @@ func TestSchedulerPreSplitsStealsAndAccounts(t *testing.T) {
 	if stolen == nil {
 		t.Fatal("no work stolen from active segments")
 	}
-	if stolen.end-stolen.cursor < minSplit {
-		t.Fatalf("stolen range %d-%d is below the minimum split", stolen.cursor, stolen.end)
+	if stolen.remaining() < minSplit {
+		t.Fatalf("stolen range %d-%d is below the minimum split", stolen.cursor.Load(), stolen.end.Load())
 	}
 	if got := totalSize(s.remaining()); got != size-4<<20-1<<20 {
 		t.Fatalf("remaining = %d bytes; want %d", got, size-4<<20-1<<20)

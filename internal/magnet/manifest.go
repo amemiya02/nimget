@@ -24,12 +24,20 @@ type Manifest struct {
 }
 
 type PayloadFile struct {
-	Path   []string
-	Size   int64
-	Offset int64
-	Pad    bool
-	meta   metainfo.FileInfo
-	before int64
+	Path    []string
+	Size    int64
+	Offset  int64
+	Pad     bool
+	meta    metainfo.FileInfo
+	before  int64
+	relPath string
+}
+
+func (f PayloadFile) rel() string {
+	if f.relPath != "" {
+		return f.relPath
+	}
+	return strings.Join(f.Path, "/")
 }
 
 func readManifest(info *metainfo.Info) (Manifest, error) {
@@ -50,7 +58,8 @@ func readManifest(info *metainfo.Info) (Manifest, error) {
 		if file.Length > 0 {
 			m.extents = append(m.extents, len(m.Files))
 		}
-		entry := PayloadFile{Path: file.BestPath(), Size: file.Length, Offset: file.TorrentOffset, Pad: pad, meta: file, before: m.Total}
+		bestPath := file.BestPath()
+		entry := PayloadFile{Path: bestPath, Size: file.Length, Offset: file.TorrentOffset, Pad: pad, meta: file, before: m.Total, relPath: strings.Join(bestPath, "/")}
 		m.Files = append(m.Files, entry)
 		if !pad {
 			payloads++

@@ -3,6 +3,7 @@
 package hls
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/aes"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +30,22 @@ import (
 	"github.com/amemiya02/nimget/internal/filelock"
 	"github.com/amemiya02/nimget/internal/httporigin"
 	"github.com/amemiya02/nimget/internal/partialfile"
+)
+
+const hlsBufferSize = 256 << 10
+
+var (
+	hlsBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, hlsBufferSize)
+			return &buf
+		},
+	}
+	hlsWriterPool = sync.Pool{
+		New: func() any {
+			return bufio.NewWriterSize(io.Discard, hlsBufferSize)
+		},
+	}
 )
 
 var (
@@ -68,17 +86,20 @@ type Progress struct {
 }
 
 func (o *Options) normalize() {
+	if o.Concurrency <= 0 {
+		o.Concurrency = 4
+	}
 	if o.Client == nil {
 		t := http.DefaultTransport.(*http.Transport).Clone()
 		t.DisableCompression = true
+		t.MaxIdleConnsPerHost = max(o.Concurrency, 16)
+		t.ReadBufferSize = hlsBufferSize
+		t.WriteBufferSize = 32 << 10
 		o.Client = &http.Client{Transport: t}
 	}
 	o.Client = httporigin.Client(o.Client)
 	if o.UserAgent == "" {
 		o.UserAgent = "nimget/1.0"
-	}
-	if o.Concurrency <= 0 {
-		o.Concurrency = 4
 	}
 	if o.MaxAttempts <= 0 {
 		o.MaxAttempts = 5
@@ -246,8 +267,8 @@ feed:
 	return context.Cause(ctx)
 }
 
-// fetchItem streams one item to a temporary file in the work dir, decrypts
-// it into its segment file, and renames that into place.
+// fetchItem streams one item to a temporary file in the work dir, decrypting
+// AES-128-CBC segments in flight, and renames the complete segment into place.
 func (d *downloader) fetchItem(ctx context.Context, work string, i int, it item) error {
 	var key []byte
 	if it.KeyURI != "" {
@@ -262,28 +283,42 @@ func (d *downloader) fetchItem(ctx context.Context, work string, i int, it item)
 	}
 	defer os.Remove(raw.Name())
 	defer raw.Close()
-	_, size, err := d.fetch(ctx, it.URI, "HLS segment", it.Off, it.Len, true, -1, fileSink{raw})
+
+	bw := hlsWriterPool.Get().(*bufio.Writer)
+	bw.Reset(raw)
+	defer func() {
+		bw.Reset(io.Discard)
+		hlsWriterPool.Put(bw)
+	}()
+
+	var s sink
+	var dec *cbcDecryptSink
+	if key != nil {
+		dec, err = newCBCDecryptSink(raw, bw, key, it.IV)
+		if err != nil {
+			return fmt.Errorf("segment %d: %w", i, err)
+		}
+		defer dec.release()
+		s = dec
+	} else {
+		s = &bufferedFileSink{f: raw, bw: bw}
+	}
+
+	_, size, err := d.fetch(ctx, it.URI, "HLS segment", it.Off, it.Len, true, -1, s)
 	if err != nil {
 		return fmt.Errorf("segment %d: %w", i, err)
 	}
-	out := raw
-	if key != nil {
-		if out, err = os.CreateTemp(work, ".dec-*"); err != nil {
-			return err
-		}
-		defer os.Remove(out.Name())
-		defer out.Close()
-		if err := decryptFile(raw, out, size, key, it.IV); err != nil {
+	if dec != nil {
+		if err := dec.finish(); err != nil {
 			return fmt.Errorf("segment %d: %w", i, err)
 		}
+	} else if err := bw.Flush(); err != nil {
+		return fmt.Errorf("segment %d: %w", i, err)
 	}
-	if err := out.Sync(); err != nil {
+	if err := raw.Close(); err != nil {
 		return err
 	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(out.Name(), segPath(work, i)); err != nil {
+	if err := os.Rename(raw.Name(), segPath(work, i)); err != nil {
 		return fmt.Errorf("segment %d: %w", i, err)
 	}
 	d.prog.finish(size)
@@ -313,39 +348,142 @@ func (d *downloader) key(ctx context.Context, uri string) ([]byte, error) {
 	return e.key, e.err
 }
 
-// decryptFile reverses AES-128-CBC with PKCS#7 padding, streaming size
-// bytes of in to out; only the final block's padding is held back.
-func decryptFile(in *os.File, out io.Writer, size int64, key, iv []byte) error {
-	if size == 0 || size%aes.BlockSize != 0 {
-		return fmt.Errorf("decrypt: ciphertext length %d is not a positive multiple of 16", size)
-	}
+// cbcDecryptSink streams AES-128-CBC decryption with PKCS#7 padding directly
+// to bw, holding back only the final cipher block until finish().
+type cbcDecryptSink struct {
+	f        *os.File
+	bw       *bufio.Writer
+	block    cipher.Block
+	iv       []byte
+	mode     cipher.BlockMode
+	scratch  *[]byte
+	carry    [aes.BlockSize]byte
+	carryLen int
+	held     [aes.BlockSize]byte
+	hasHeld  bool
+	total    int64
+}
+
+func newCBCDecryptSink(f *os.File, bw *bufio.Writer, key, iv []byte) (*cbcDecryptSink, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return fmt.Errorf("decrypt: %w", err)
+		return nil, fmt.Errorf("decrypt: %w", err)
 	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
+	return &cbcDecryptSink{
+		f:       f,
+		bw:      bw,
+		block:   block,
+		iv:      iv,
+		mode:    cipher.NewCBCDecrypter(block, iv),
+		scratch: hlsBufPool.Get().(*[]byte),
+	}, nil
+}
+
+func (c *cbcDecryptSink) release() {
+	if c.scratch != nil {
+		hlsBufPool.Put(c.scratch)
+		c.scratch = nil
+	}
+}
+
+func (c *cbcDecryptSink) reset() error {
+	if err := c.f.Truncate(0); err != nil {
 		return err
 	}
-	mode := cipher.NewCBCDecrypter(block, iv)
-	buf := make([]byte, 64<<10) // a multiple of the block size
-	for left := size; left > 0; {
-		chunk := buf[:min(int64(len(buf)), left)]
-		if _, err := io.ReadFull(in, chunk); err != nil {
-			return fmt.Errorf("decrypt: %w", err)
+	if _, err := c.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	c.bw.Reset(c.f)
+	c.mode = cipher.NewCBCDecrypter(c.block, c.iv)
+	c.carryLen = 0
+	c.hasHeld = false
+	c.total = 0
+	return nil
+}
+
+func (c *cbcDecryptSink) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	origLen := len(p)
+	c.total += int64(origLen)
+	out := *c.scratch
+
+	// First complete any partial block in carry.
+	if c.carryLen > 0 {
+		need := aes.BlockSize - c.carryLen
+		if len(p) < need {
+			copy(c.carry[c.carryLen:], p)
+			c.carryLen += len(p)
+			return origLen, nil
 		}
-		mode.CryptBlocks(chunk, chunk)
-		if left -= int64(len(chunk)); left == 0 {
-			p := int(chunk[len(chunk)-1])
-			if p == 0 || p > aes.BlockSize || !bytes.Equal(chunk[len(chunk)-p:], bytes.Repeat([]byte{byte(p)}, p)) {
-				return errors.New("decrypt: bad PKCS#7 padding (wrong key or IV?)")
+		copy(c.carry[c.carryLen:], p[:need])
+		p = p[need:]
+		c.carryLen = 0
+		if c.hasHeld {
+			var plain [aes.BlockSize]byte
+			c.mode.CryptBlocks(plain[:], c.held[:])
+			if _, err := c.bw.Write(plain[:]); err != nil {
+				return 0, err
 			}
-			chunk = chunk[:len(chunk)-p]
 		}
-		if _, err := out.Write(chunk); err != nil {
+		c.held = c.carry
+		c.hasHeld = true
+	}
+
+	fullBytes := len(p) &^ (aes.BlockSize - 1)
+	if fullBytes > 0 {
+		if c.hasHeld {
+			var plain [aes.BlockSize]byte
+			c.mode.CryptBlocks(plain[:], c.held[:])
+			if _, err := c.bw.Write(plain[:]); err != nil {
+				return 0, err
+			}
+		}
+		// Decrypt all complete blocks except the last one, which becomes held.
+		toDecrypt := fullBytes - aes.BlockSize
+		off := 0
+		for off < toDecrypt {
+			chunk := min(len(out), toDecrypt-off)
+			c.mode.CryptBlocks(out[:chunk], p[off:off+chunk])
+			if _, err := c.bw.Write(out[:chunk]); err != nil {
+				return 0, err
+			}
+			off += chunk
+		}
+		copy(c.held[:], p[toDecrypt:fullBytes])
+		c.hasHeld = true
+		p = p[fullBytes:]
+	}
+
+	if len(p) > 0 {
+		copy(c.carry[:], p)
+		c.carryLen = len(p)
+	}
+	return origLen, nil
+}
+
+func (c *cbcDecryptSink) finish() error {
+	if c.total == 0 || c.carryLen != 0 || !c.hasHeld {
+		return fmt.Errorf("decrypt: ciphertext length %d is not a positive multiple of 16", c.total)
+	}
+	var last [aes.BlockSize]byte
+	c.mode.CryptBlocks(last[:], c.held[:])
+	pad := int(last[aes.BlockSize-1])
+	if pad == 0 || pad > aes.BlockSize {
+		return errors.New("decrypt: bad PKCS#7 padding (wrong key or IV?)")
+	}
+	for i := aes.BlockSize - pad; i < aes.BlockSize; i++ {
+		if last[i] != byte(pad) {
+			return errors.New("decrypt: bad PKCS#7 padding (wrong key or IV?)")
+		}
+	}
+	if pad < aes.BlockSize {
+		if _, err := c.bw.Write(last[:aes.BlockSize-pad]); err != nil {
 			return err
 		}
 	}
-	return nil
+	return c.bw.Flush()
 }
 
 func segPath(work string, i int) string { return filepath.Join(work, fmt.Sprintf("%06d.seg", i)) }
@@ -471,6 +609,8 @@ func writeFileSynced(path string, data []byte) error {
 	return nil
 }
 
+type writerOnly struct{ io.Writer }
+
 // commit assembles the items in a fresh file inside the work directory.
 //
 // ponytail: the work dir doubles disk use until this concat; to avoid it,
@@ -484,12 +624,21 @@ func commit(work, dest, owner string, n int) error {
 	part := f.Name()
 	defer os.Remove(part)
 	defer f.Close()
+	bufPtr := hlsBufPool.Get().(*[]byte)
+	defer hlsBufPool.Put(bufPtr)
+	buf := *bufPtr
+	var dst io.Writer = f
+	if runtime.GOOS != "linux" {
+		// Bypass os.File.ReadFrom on non-Linux platforms where it falls back
+		// to a 32 KiB buffer instead of using buf.
+		dst = writerOnly{f}
+	}
 	for i := range n {
 		seg, err := partialfile.Open(segPath(work, i), os.O_RDONLY, 0)
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(f, seg)
+		_, err = io.CopyBuffer(dst, seg, buf)
 		seg.Close()
 		if err != nil {
 			return fmt.Errorf("concatenate segment %d: %w", i, err)

@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
@@ -14,6 +15,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/amemiya02/nimget/internal/download"
@@ -35,16 +38,22 @@ type memSink struct{ bytes.Buffer }
 
 func (m *memSink) reset() error { m.Buffer.Reset(); return nil }
 
-type fileSink struct{ f *os.File }
+type bufferedFileSink struct {
+	f  *os.File
+	bw *bufio.Writer
+}
 
-func (s fileSink) Write(p []byte) (int, error) { return s.f.Write(p) }
+func (s *bufferedFileSink) Write(p []byte) (int, error) { return s.bw.Write(p) }
 
-func (s fileSink) reset() error {
+func (s *bufferedFileSink) reset() error {
 	if err := s.f.Truncate(0); err != nil {
 		return err
 	}
-	_, err := s.f.Seek(0, io.SeekStart)
-	return err
+	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	s.bw.Reset(s.f)
+	return nil
 }
 
 // get fetches a small resource (a playlist or key) into memory. It returns
@@ -148,20 +157,25 @@ func (d *downloader) getOnce(ctx context.Context, uri, label string, off, n, lim
 	}
 
 	var written int64
-	chunk := make([]byte, d.readSize())
+	bufPtr := hlsBufPool.Get().(*[]byte)
+	defer hlsBufPool.Put(bufPtr)
+	chunk := (*bufPtr)[:d.readSize()]
+	hasLimiters := len(d.opts.Limiters) > 0
+	sawEOF := false
 	for want < 0 || written < want {
 		k, readErr := resp.Body.Read(chunk)
 		if k > 0 {
-			stall.Stop() // waiting on a rate limiter is not a stall
-			for _, l := range d.opts.Limiters {
-				if err := l.WaitN(reqCtx, k); err != nil {
-					if reqCtx.Err() != nil {
-						return nil, 0, interrupted(err)
+			stall.Pause() // waiting on a rate limiter is not a stall
+			if hasLimiters {
+				for _, l := range d.opts.Limiters {
+					if err := l.WaitN(reqCtx, k); err != nil {
+						if reqCtx.Err() != nil {
+							return nil, 0, interrupted(err)
+						}
+						return nil, 0, fatal(fmt.Errorf("rate limiter: %w", err))
 					}
-					return nil, 0, fatal(fmt.Errorf("rate limiter: %w", err))
 				}
 			}
-			stall.Reset(d.opts.StallTimeout)
 			keep := chunk[min(int64(k), skip):k]
 			skip -= int64(k - len(keep))
 			if want >= 0 {
@@ -170,6 +184,7 @@ func (d *downloader) getOnce(ctx context.Context, uri, label string, off, n, lim
 			if _, err := w.Write(keep); err != nil {
 				return nil, 0, fatal(fmt.Errorf("GET %s: write: %w", label, err))
 			}
+			stall.Resume()
 			written += int64(len(keep))
 			onRead(len(keep))
 			if limit >= 0 && written > limit {
@@ -177,11 +192,18 @@ func (d *downloader) getOnce(ctx context.Context, uri, label string, off, n, lim
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
+			sawEOF = true
 			break
 		}
 		if readErr != nil {
 			return nil, 0, interrupted(readErr)
 		}
+	}
+	if !sawEOF && want >= 0 && written == want && resp.ContentLength == want && skip == 0 {
+		// Trigger Go's net/http body EOF detection so keep-alive connections
+		// return to the pool instead of closing after every segment.
+		var drain [1]byte
+		_, _ = resp.Body.Read(drain[:])
 	}
 	if want >= 0 && written != want {
 		return nil, 0, retryable(fmt.Errorf("GET %s: short response: got %d bytes, want %d", label, written, want))
@@ -202,7 +224,7 @@ func rangeStart(header string) (int64, bool) {
 
 // readSize keeps each read within every limiter's burst so WaitN never fails.
 func (d *downloader) readSize() int {
-	size := 32 << 10
+	size := hlsBufferSize
 	for _, l := range d.opts.Limiters {
 		if b := l.Burst(); b > 0 {
 			size = min(size, b)
@@ -287,23 +309,79 @@ func fullJitter(ceiling time.Duration) time.Duration {
 
 // stallTimer fires when a request receives nothing for its timeout. It is
 // armed once the transport hands over a connection, so waiting for a pooled
-// connection never counts.
+// connection never counts, using lock-free atomics in the read loop.
 type stallTimer struct {
-	timer   *time.Timer
 	timeout time.Duration
+	epoch   time.Time
+	fire    func()
+	since   atomic.Int64
+
+	mu     sync.Mutex
+	timer  *time.Timer
+	closed bool
 }
 
 func newStallTimer(timeout time.Duration, fire func()) *stallTimer {
-	t := time.AfterFunc(timeout, fire)
-	t.Stop()
-	return &stallTimer{timer: t, timeout: timeout}
+	s := &stallTimer{
+		timeout: timeout,
+		epoch:   time.Now(),
+		fire:    fire,
+	}
+	s.since.Store(-1)
+	return s
 }
 
-func (s *stallTimer) Stop()                 { s.timer.Stop() }
-func (s *stallTimer) Reset(d time.Duration) { s.timer.Reset(d) }
+func (s *stallTimer) arm() {
+	s.since.Store(int64(time.Since(s.epoch)))
+	s.mu.Lock()
+	if !s.closed {
+		if s.timer == nil {
+			s.timer = time.AfterFunc(s.timeout, s.onTick)
+		} else {
+			s.timer.Reset(s.timeout)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *stallTimer) onTick() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	since := s.since.Load()
+	if since < 0 {
+		s.timer.Reset(s.timeout)
+		s.mu.Unlock()
+		return
+	}
+	elapsed := time.Since(s.epoch) - time.Duration(since)
+	if elapsed >= s.timeout {
+		s.closed = true
+		s.mu.Unlock()
+		s.fire()
+		return
+	}
+	s.timer.Reset(s.timeout - elapsed)
+	s.mu.Unlock()
+}
+
+func (s *stallTimer) Pause()  { s.since.Store(-1) }
+func (s *stallTimer) Resume() { s.since.Store(int64(time.Since(s.epoch))) }
+
+func (s *stallTimer) Stop() {
+	s.since.Store(-1)
+	s.mu.Lock()
+	s.closed = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.mu.Unlock()
+}
 
 func (s *stallTimer) trace(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { s.timer.Reset(s.timeout) },
+		GotConn: func(httptrace.GotConnInfo) { s.arm() },
 	})
 }

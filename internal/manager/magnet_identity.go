@@ -35,7 +35,7 @@ func (m *Manager) reconcileMagnetIdentity(ctx context.Context, j *job, verified 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	items, err := m.repo.List(ctx)
+	items, err := m.listActiveMagnetsLocked(ctx)
 	if err != nil {
 		return err
 	}

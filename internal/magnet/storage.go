@@ -57,7 +57,19 @@ type filePiece struct {
 }
 
 func (p filePiece) ReadAt(b []byte, off int64) (int, error) {
-	return io.NewSectionReader(p.storage.file, p.piece.Offset(), p.piece.Length()).ReadAt(b, off)
+	limit := p.piece.Length()
+	if off < 0 || off >= limit {
+		return 0, io.EOF
+	}
+	maxLen := limit - off
+	if int64(len(b)) > maxLen {
+		n, err := p.storage.file.ReadAt(b[:maxLen], p.piece.Offset()+off)
+		if err == nil {
+			err = io.EOF
+		}
+		return n, err
+	}
+	return p.storage.file.ReadAt(b, p.piece.Offset()+off)
 }
 
 func (p filePiece) WriteAt(b []byte, off int64) (int, error) {

@@ -22,22 +22,19 @@ func (d *Desktop) MissingDownloadFiles(ctx context.Context, ids []string) (map[s
 		return nil, err
 	}
 	missing := make(map[string]MissingDownloadFile)
-	for _, id := range ids {
+	items, err := m.GetMany(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
 		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		item, err := m.Get(ctx, id)
-		if errors.Is(err, download.ErrNotFound) {
-			continue
-		}
-		if err != nil {
 			return nil, err
 		}
 		if item.Status != download.StatusCompleted {
 			continue
 		}
 		if exists, err := downloadedOutputExists(item); err == nil && !exists {
-			missing[id] = MissingDownloadFile{
+			missing[item.ID] = MissingDownloadFile{
 				Destination:   item.Destination,
 				FolderMissing: downloadFolderMissing(filepath.Dir(item.Destination)),
 			}

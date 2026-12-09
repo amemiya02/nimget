@@ -55,7 +55,9 @@ func (c *checksum) verify(data io.Reader) error {
 		return nil
 	}
 	h := c.new()
-	if _, err := io.Copy(h, data); err != nil {
+	bufPtr := getTransferBuf()
+	defer putTransferBuf(bufPtr)
+	if _, err := io.CopyBuffer(h, data, *bufPtr); err != nil {
 		return fmt.Errorf("calculate %s: %w", c.algo, err)
 	}
 	if got := h.Sum(nil); subtle.ConstantTimeCompare(got, c.want) != 1 {

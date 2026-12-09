@@ -40,6 +40,8 @@ func (c checkpoint) resumable(want checkpoint) bool {
 }
 
 // createCheckpoint reserves the sidecar without overwriting another file.
+// Ownership metadata stays in the OS page cache until the first progress
+// checkpoint or final commit syncs the download durably.
 func createCheckpoint(path string, state checkpoint) error {
 	if err := state.validate(); err != nil {
 		return err
@@ -52,11 +54,7 @@ func createCheckpoint(path string, state checkpoint) error {
 		_ = f.Close()
 		return err
 	}
-	err = errors.Join(f.Sync(), f.Close())
-	if err == nil {
-		syncDir(filepath.Dir(path))
-	}
-	return err
+	return f.Close()
 }
 
 func writeCheckpoint(path string, state checkpoint) error {

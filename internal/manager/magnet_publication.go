@@ -256,6 +256,7 @@ func (m *Manager) changePublicationReservation(ctx context.Context, item *downlo
 	if err := m.saveMagnetCheckpoint(ctx, reserved); err != nil {
 		return err
 	}
+	m.noteDestinationLocked(reserved.ID, reserved.Destination)
 	*item = reserved
 	return nil
 }

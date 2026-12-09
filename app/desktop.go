@@ -245,30 +245,26 @@ func (d *Desktop) do(fn func(*manager.Manager) error) error {
 
 // PauseAll pauses every queued or running download.
 func (d *Desktop) PauseAll() error {
-	return d.each(func(m *manager.Manager, item download.Item) error {
-		if item.Status == download.StatusQueued || item.Status == download.StatusRunning {
-			return m.Pause(context.Background(), item.ID)
-		}
-		return nil
+	// Pause queued items first so stopping a running task cannot immediately
+	// start another queued download before PauseAll reaches it.
+	return d.eachByStatus([]download.Status{download.StatusQueued, download.StatusRunning}, func(m *manager.Manager, item download.Item) error {
+		return m.Pause(context.Background(), item.ID)
 	})
 }
 
 // ResumeAll requeues every paused download.
 func (d *Desktop) ResumeAll() error {
-	return d.each(func(m *manager.Manager, item download.Item) error {
-		if item.Status == download.StatusPaused {
-			return m.Resume(context.Background(), item.ID)
-		}
-		return nil
+	return d.eachByStatus([]download.Status{download.StatusPaused}, func(m *manager.Manager, item download.Item) error {
+		return m.Resume(context.Background(), item.ID)
 	})
 }
 
-func (d *Desktop) each(fn func(*manager.Manager, download.Item) error) error {
+func (d *Desktop) eachByStatus(statuses []download.Status, fn func(*manager.Manager, download.Item) error) error {
 	m, err := d.manager()
 	if err != nil {
 		return err
 	}
-	items, err := m.List(context.Background())
+	items, err := m.ListByStatus(context.Background(), statuses...)
 	if err != nil {
 		return err
 	}

@@ -160,6 +160,11 @@ type Event struct {
 	TaskCompleted bool `json:"-"`
 }
 
+type DestinationEntry struct {
+	ID          string
+	Destination string
+}
+
 type Repository interface {
 	Create(context.Context, Item) error
 	Get(context.Context, string) (Item, error)

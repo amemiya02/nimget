@@ -24,12 +24,15 @@ func (m Manifest) VerifyDirectory(ctx context.Context, seal func(PayloadFile, fu
 	if m.info.HasV1() {
 		v1 = &v1PieceVerifier{info: m.info, hash: sha1.New()}
 	}
+	bufPtr := verifyBufPool.Get().(*[]byte)
+	defer verifyBufPool.Put(bufPtr)
+	buf := *bufPtr
 	var v1Offset int64
 	fillV1 := func(end int64) error {
 		if v1 == nil || end == v1Offset {
 			return nil
 		}
-		_, err := io.CopyN(v1, cancellableReader{ctx, zeroReader{}}, end-v1Offset)
+		err := copyExact(v1, cancellableReader{ctx, zeroReader{}}, end-v1Offset, buf)
 		v1Offset = end
 		return err
 	}
@@ -64,7 +67,7 @@ func (m Manifest) VerifyDirectory(ctx context.Context, seal func(PayloadFile, fu
 				v2 = merkle.NewHash()
 				writers = append(writers, v2)
 			}
-			if _, err := io.CopyN(io.MultiWriter(writers...), cancellableReader{ctx, file}, entry.Size); err != nil {
+			if err := copyExact(io.MultiWriter(writers...), cancellableReader{ctx, file}, entry.Size, buf); err != nil {
 				return "", err
 			}
 			if v2 != nil && entry.Size != 0 && (!entry.meta.PiecesRoot.Ok || !bytes.Equal(v2.Sum(nil), entry.meta.PiecesRoot.Value[:])) {

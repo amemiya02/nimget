@@ -77,5 +77,6 @@ ON CONFLICT(pairing_id, handoff_id) DO NOTHING`
 	if err := tx.Commit(); err != nil {
 		return download.HandoffReceipt{}, err
 	}
+	s.destVersion.Add(1)
 	return download.HandoffReceipt{TaskID: item.ID, WebsiteSessionPersistence: persistence, Created: true}, nil
 }

@@ -49,7 +49,7 @@ func (m *Manager) addMagnet(ctx context.Context, req download.Request) (download
 	if _, err := m.confineMagnetDirectory(dir); err != nil {
 		return invalid(err)
 	}
-	items, err := m.repo.List(ctx)
+	items, err := m.listActiveMagnetsLocked(ctx)
 	if err != nil {
 		return download.Item{}, err
 	}
@@ -88,6 +88,7 @@ func (m *Manager) addMagnet(ctx context.Context, req download.Request) (download
 	if err := m.repo.Create(ctx, item); err != nil {
 		return download.Item{}, err
 	}
+	m.noteDestinationLocked(item.ID, item.Destination)
 	m.log.Info("magnet download added", "id", id)
 	m.publish(download.EventUpdated, item)
 	m.signal()
@@ -260,6 +261,7 @@ func (m *Manager) prepareMagnet(ctx context.Context, j *job, name string, manife
 		root.Close()
 		return nil, nil, download.MagnetObject{}, err
 	}
+	m.noteDestinationLocked(item.ID, item.Destination)
 	source.Metadata = nil
 	j.item = item
 	j.total.Store(manifest.Total)
@@ -327,26 +329,15 @@ func (m *Manager) saveMagnetCheckpoint(ctx context.Context, item download.Item) 
 // reserveMagnetDestination is called under the manager lock so a web download
 // and a magnet cannot both reserve the same name.
 func (m *Manager) reserveMagnetDestination(ctx context.Context, id, dir, name string) (string, error) {
-	items, err := m.repo.List(ctx)
+	view, err := m.reservationViewLocked(ctx)
 	if err != nil {
 		return "", err
 	}
-	for _, item := range items {
-		if item.ID == id || item.Destination == "" {
-			continue
-		}
-		reserved := reservationPath(item.Destination)
-		if samePath(reserved, dir) || within(reserved, dir) {
-			return "", download.ErrDestinationBusy
-		}
+	if view.dirBlocked(dir, id) {
+		return "", download.ErrDestinationBusy
 	}
 	dest, err := freeName(dir, name, func(path string) bool {
-		for _, item := range items {
-			if item.ID != id && reservationsClash(item.Destination, path) {
-				return true
-			}
-		}
-		return false
+		return view.owner(path, id) != ""
 	})
 	if err != nil {
 		return "", err

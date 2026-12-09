@@ -17,11 +17,10 @@ func (i interval) size() int64 { return i.End - i.Start }
 
 // segment is one connection's claim on [cursor, end). Only the owning worker
 // advances cursor, and only after the bytes are written; the scheduler may
-// lower end to hand the upper half to another connection.
+// lower end under scheduler.mu to hand the upper half to another connection.
 type segment struct {
-	mu     sync.Mutex
-	cursor int64
-	end    int64
+	cursor atomic.Int64
+	end    atomic.Int64
 
 	// Throughput sample for slow-connection replacement, reset per request.
 	started atomic.Int64 // unix nanoseconds
@@ -29,26 +28,27 @@ type segment struct {
 	abort   atomic.Pointer[func()]
 }
 
+func newSegment(start, end int64) *segment {
+	s := &segment{}
+	s.cursor.Store(start)
+	s.end.Store(end)
+	return s
+}
+
 func (s *segment) remaining() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.end - s.cursor
+	return max(0, s.end.Load()-s.cursor.Load())
 }
 
 // window returns the cursor and how many bytes, at most limit, the worker may
 // write next.
 func (s *segment) window(limit int64) (cursor, n int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.cursor, min(limit, s.end-s.cursor)
+	c := s.cursor.Load()
+	return c, min(limit, s.end.Load()-c)
 }
 
 // advance records n written bytes and reports whether the segment is done.
 func (s *segment) advance(n int64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.cursor += n
-	return s.cursor >= s.end
+	return s.cursor.Add(n) >= s.end.Load()
 }
 
 func (s *segment) resetSample(now time.Time) {
@@ -123,7 +123,7 @@ func (s *scheduler) next() *segment {
 	if len(s.pending) > 0 {
 		iv := s.pending[0]
 		s.pending = s.pending[1:]
-		seg := &segment{cursor: iv.Start, end: iv.End}
+		seg := newSegment(iv.Start, iv.End)
 		s.active[seg] = struct{}{}
 		return seg
 	}
@@ -137,16 +137,15 @@ func (s *scheduler) next() *segment {
 	if victim == nil || most < 2*s.minSplit {
 		return nil
 	}
-	victim.mu.Lock()
-	r := victim.end - victim.cursor
+	c := victim.cursor.Load()
+	e := victim.end.Load()
+	r := e - c
 	if r < 2*s.minSplit {
-		victim.mu.Unlock()
 		return nil
 	}
-	mid := victim.cursor + r/2
-	stolen := &segment{cursor: mid, end: victim.end}
-	victim.end = mid
-	victim.mu.Unlock()
+	mid := c + r/2
+	stolen := newSegment(mid, e)
+	victim.end.Store(mid)
 	s.active[stolen] = struct{}{}
 	return stolen
 }
@@ -156,12 +155,10 @@ func (s *scheduler) release(seg *segment) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.active, seg)
-	seg.mu.Lock()
-	if seg.cursor < seg.end {
-		s.pending = append(s.pending, interval{seg.cursor, seg.end})
+	if c, e := seg.cursor.Load(), seg.end.Load(); c < e {
+		s.pending = append(s.pending, interval{c, e})
 		sort.Slice(s.pending, func(a, b int) bool { return s.pending[a].Start < s.pending[b].Start })
 	}
-	seg.mu.Unlock()
 }
 
 // remaining lists every byte range not yet written, sorted by offset. Bytes a
@@ -172,11 +169,9 @@ func (s *scheduler) remaining() []interval {
 	defer s.mu.Unlock()
 	out := append([]interval(nil), s.pending...)
 	for seg := range s.active {
-		seg.mu.Lock()
-		if seg.cursor < seg.end {
-			out = append(out, interval{seg.cursor, seg.end})
+		if c, e := seg.cursor.Load(), seg.end.Load(); c < e {
+			out = append(out, interval{c, e})
 		}
-		seg.mu.Unlock()
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].Start < out[b].Start })
 	return out

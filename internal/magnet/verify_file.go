@@ -7,7 +7,26 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 )
+
+var verifyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256<<10)
+		return &buf
+	},
+}
+
+func copyExact(dst io.Writer, src io.Reader, n int64, buf []byte) error {
+	written, err := io.CopyBuffer(dst, io.LimitReader(src, n), buf)
+	if err != nil {
+		return err
+	}
+	if written != n {
+		return io.EOF
+	}
+	return nil
+}
 
 // VerifySingleFile binds the staged bytes to verified torrent metadata and
 // returns the content digest used when reconciling publication and cleanup.
@@ -29,7 +48,9 @@ func FileDigest(ctx context.Context, f *os.File, size int64) (string, error) {
 		return "", errors.New("download file size changed")
 	}
 	digest := sha256.New()
-	if _, err := io.CopyN(digest, cancellableReader{ctx, f}, size); err != nil {
+	bufPtr := verifyBufPool.Get().(*[]byte)
+	defer verifyBufPool.Put(bufPtr)
+	if err := copyExact(digest, cancellableReader{ctx, f}, size, *bufPtr); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil

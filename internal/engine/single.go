@@ -56,7 +56,7 @@ func (s *singleStream) open(ctx context.Context, j *job, etag string) (*streamRe
 	s.first = nil
 	response.stall = newStallTimer(timeout, func() { response.cancel(ErrStalled) })
 	if response.resp != nil {
-		response.stall.Reset(timeout)
+		response.stall.arm()
 		return response, nil
 	}
 
@@ -174,19 +174,28 @@ func (j *job) singleOnce(ctx context.Context, info probeInfo, f *os.File, stream
 	total := resp.ContentLength
 	j.progress.total.Store(total)
 
-	buf := make([]byte, bufferSize)
+	bufPtr := getTransferBuf()
+	defer putTransferBuf(bufPtr)
+	buf := *bufPtr
+	hasLimiters := len(e.cfg.Limiters) > 0
 	var written int64
 	for {
-		n, readErr := resp.Body.Read(buf[:e.limit(bufferSize)])
+		limit := int64(bufferSize)
+		if hasLimiters {
+			limit = e.limit(limit)
+		}
+		n, readErr := resp.Body.Read(buf[:limit])
 		if n > 0 {
-			response.stall.Stop()
-			if err := e.wait(ctx, n); err != nil {
-				return interruptedStream(ctx, response.ctx, err)
+			response.stall.Pause()
+			if hasLimiters {
+				if err := e.wait(ctx, n); err != nil {
+					return interruptedStream(ctx, response.ctx, err)
+				}
 			}
 			if _, err := f.Write(buf[:n]); err != nil {
 				return fatal(fmt.Errorf("write partial file: %w", err))
 			}
-			response.stall.Reset(e.cfg.StallTimeout)
+			response.stall.Resume()
 			written += int64(n)
 			j.progress.completed.Store(written)
 		}

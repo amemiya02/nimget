@@ -73,8 +73,9 @@ func (j *job) ranged(ctx context.Context, info probeInfo) error {
 	defer cancel(nil)
 
 	var workers sync.WaitGroup
-	r.alive.Store(int32(j.connections))
-	for range j.connections {
+	workerCount := min(j.connections, max(1, len(r.sched.pending)))
+	r.alive.Store(int32(workerCount))
+	for range workerCount {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -100,18 +101,22 @@ func (j *job) ranged(ctx context.Context, info probeInfo) error {
 	close(stop)
 	background.Wait()
 
-	// Final checkpoint on success, failure, and cancellation alike.
-	cpErr := r.checkpoint()
-	if cause := context.Cause(workCtx); cause != nil && !errors.Is(cause, context.Canceled) {
-		return errors.Join(cause, cpErr)
-	}
-	if err := ctx.Err(); err != nil {
-		return errors.Join(err, cpErr)
-	}
-	if cpErr != nil {
-		return cpErr
-	}
-	if left := r.sched.remaining(); len(left) > 0 {
+	cause := context.Cause(workCtx)
+	left := r.sched.remaining()
+	// Persist a final resume checkpoint when interrupted or failed; on a clean
+	// completion commit() immediately removes .part.meta, so a single data sync
+	// suffices before placement.
+	if (cause != nil && !errors.Is(cause, context.Canceled)) || ctx.Err() != nil || len(left) > 0 {
+		cpErr := r.checkpoint()
+		if cause != nil && !errors.Is(cause, context.Canceled) {
+			return errors.Join(cause, cpErr)
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, cpErr)
+		}
+		if cpErr != nil {
+			return cpErr
+		}
 		return fmt.Errorf("download stopped with %d bytes left", totalSize(left))
 	}
 	if err := f.Sync(); err != nil {
@@ -217,12 +222,15 @@ func (r *rangedRun) verifyPartial(ctx context.Context, cp checkpoint, want *chec
 // the file, updating progress, or changing the old checkpoint on interruption.
 func (r *rangedRun) verifySaved(ctx context.Context, cp checkpoint) error {
 	sort.Slice(cp.Remaining, func(i, j int) bool { return cp.Remaining[i].Start < cp.Remaining[j].Start })
-	buf, saved := make([]byte, bufferSize), make([]byte, bufferSize)
+	bufPtr, savedPtr := getTransferBuf(), getTransferBuf()
+	defer putTransferBuf(bufPtr)
+	defer putTransferBuf(savedPtr)
+	buf, saved := *bufPtr, *savedPtr
 	verify := func(start, end int64) error {
 		if start == end {
 			return nil
 		}
-		_, err := r.fetch(ctx, &segment{cursor: start, end: end}, buf, saved)
+		_, err := r.fetch(ctx, newSegment(start, end), buf, saved)
 		return err
 	}
 	var start int64
@@ -310,7 +318,9 @@ func (r *rangedRun) replaceSlow() {
 func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 	e := r.job.engine
 	defer r.alive.Add(-1)
-	buf := make([]byte, bufferSize)
+	bufPtr := getTransferBuf()
+	defer putTransferBuf(bufPtr)
+	buf := *bufPtr
 	failures := 0
 	for ctx.Err() == nil {
 		seg := r.sched.next()
@@ -357,9 +367,7 @@ func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 // fetch downloads a segment, or compares it to the file when saved is supplied.
 func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) (progressed bool, err error) {
 	e := r.job.engine
-	seg.mu.Lock()
-	start, end := seg.cursor, seg.end
-	seg.mu.Unlock()
+	start, end := seg.cursor.Load(), seg.end.Load()
 	if start >= end {
 		return false, nil
 	}
@@ -412,9 +420,22 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		return false, aerr
 	}
 
+	hasLimiters := len(e.cfg.Limiters) > 0
+	bufLen := int64(len(buf))
+	sawEOF := false
 	for {
-		cursor, n := seg.window(e.limit(int64(len(buf))))
+		limit := bufLen
+		if hasLimiters {
+			limit = e.limit(limit)
+		}
+		cursor, n := seg.window(limit)
 		if n <= 0 {
+			if !sawEOF && cursor >= end {
+				// Trigger Go's net/http body EOF accounting so keep-alive
+				// connections return to the pool instead of closing.
+				var drain [1]byte
+				_, _ = resp.Body.Read(drain[:])
+			}
 			return progressed, nil // done, or the rest was stolen
 		}
 		// Write whatever each read returns: progress and checkpoints then move
@@ -422,9 +443,11 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		// the buffer, which keeps steals from cutting through it.
 		m, readErr := resp.Body.Read(buf[:n])
 		if m > 0 {
-			stall.Stop() // neither a rate limit nor a slow disk is a stall
-			if err := e.wait(ctx, m); err != nil {
-				return progressed, interrupted(err)
+			stall.Pause() // neither a rate limit nor a slow disk is a stall
+			if hasLimiters {
+				if err := e.wait(ctx, m); err != nil {
+					return progressed, interrupted(err)
+				}
 			}
 			if saved == nil {
 				if _, err := r.file.WriteAt(buf[:m], cursor); err != nil {
@@ -438,7 +461,7 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 					return progressed, fatal(ErrSourceChanged)
 				}
 			}
-			stall.Reset(e.cfg.StallTimeout)
+			stall.Resume()
 			seg.advance(int64(m))
 			seg.bytes.Add(int64(m))
 			if saved == nil {
@@ -448,6 +471,7 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) && int64(m) == n {
+				sawEOF = true
 				continue // the next window reports completion
 			}
 			if errors.Is(readErr, io.EOF) {

@@ -8,6 +8,8 @@ import (
 	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -98,24 +100,89 @@ func fullJitter(ceiling time.Duration) time.Duration {
 
 // stallTimer fires when a request receives nothing for its timeout. It starts
 // only once the transport hands over a connection, so waiting for a pooled
-// connection slot never counts, and callers stop it around disk writes.
+// connection slot never counts, and callers pause it around disk writes and
+// rate-limiter waits using lock-free atomics instead of resetting runtime timers
+// on every read.
 type stallTimer struct {
-	timer   *time.Timer
 	timeout time.Duration
+	epoch   time.Time
+	fire    func()
+
+	// since holds monotonic nanoseconds since epoch when waiting on the network,
+	// or -1 when paused/unarmed.
+	since atomic.Int64
+
+	mu     sync.Mutex
+	timer  *time.Timer
+	closed bool
 }
 
 func newStallTimer(timeout time.Duration, fire func()) *stallTimer {
-	t := time.AfterFunc(timeout, fire)
-	t.Stop()
-	return &stallTimer{timer: t, timeout: timeout}
+	s := &stallTimer{
+		timeout: timeout,
+		epoch:   time.Now(),
+		fire:    fire,
+	}
+	s.since.Store(-1)
+	return s
 }
 
-func (s *stallTimer) Stop()                 { s.timer.Stop() }
-func (s *stallTimer) Reset(d time.Duration) { s.timer.Reset(d) }
+func (s *stallTimer) arm() {
+	s.since.Store(int64(time.Since(s.epoch)))
+	s.mu.Lock()
+	if !s.closed {
+		if s.timer == nil {
+			s.timer = time.AfterFunc(s.timeout, s.onTick)
+		} else {
+			s.timer.Reset(s.timeout)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *stallTimer) onTick() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	since := s.since.Load()
+	if since < 0 {
+		s.timer.Reset(s.timeout)
+		s.mu.Unlock()
+		return
+	}
+	elapsed := time.Since(s.epoch) - time.Duration(since)
+	if elapsed >= s.timeout {
+		s.closed = true
+		s.mu.Unlock()
+		s.fire()
+		return
+	}
+	s.timer.Reset(s.timeout - elapsed)
+	s.mu.Unlock()
+}
+
+// Pause suspends stall accounting while blocked on local I/O or rate limits.
+func (s *stallTimer) Pause() { s.since.Store(-1) }
+
+// Resume restarts stall accounting from now without touching the timer heap.
+func (s *stallTimer) Resume() { s.since.Store(int64(time.Since(s.epoch))) }
+
+// Stop permanently cancels the stall timer.
+func (s *stallTimer) Stop() {
+	s.since.Store(-1)
+	s.mu.Lock()
+	s.closed = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.mu.Unlock()
+}
 
 // trace arms the timer when the request gets its connection.
 func (s *stallTimer) trace(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { s.timer.Reset(s.timeout) },
+		GotConn: func(httptrace.GotConnInfo) { s.arm() },
 	})
 }

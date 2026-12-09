@@ -103,13 +103,14 @@ type Manager struct {
 	settings atomic.Pointer[settings.Settings]
 
 	// mu serializes status transitions, guards active, retryAt, hostConns,
-	// and job items, and orders published events with the state they
-	// describe. Publish must not block.
-	mu        sync.Mutex
-	sequence  int64
-	active    map[string]*job
-	retryAt   map[string]time.Time
-	hostConns map[string]int
+	// reservations, and job items, and orders published events with the state
+	// they describe. Publish must not block.
+	mu           sync.Mutex
+	sequence     int64
+	active       map[string]*job
+	retryAt      map[string]time.Time
+	hostConns    map[string]int
+	reservations *reservationIndex
 }
 
 func New(repo download.Repository, runner download.Runner, opts Options) (*Manager, error) {
@@ -146,6 +147,7 @@ func New(repo download.Repository, runner download.Runner, opts Options) (*Manag
 		wake: make(chan struct{}, 1), progressWake: make(chan struct{}, 1),
 		global: rate.NewLimiter(rate.Inf, limiterBurst),
 		active: make(map[string]*job), retryAt: make(map[string]time.Time), hostConns: make(map[string]int),
+		reservations: newReservationIndex(),
 	}
 	stored, ok, err := repo.LoadSettings(context.Background())
 	if err != nil {
@@ -332,17 +334,12 @@ func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout 
 	}
 	// Two items sharing a destination would share .part files, and deleting
 	// one with its files would destroy the other's data.
-	items, err := m.repo.List(ctx)
+	view, err := m.reservationViewLocked(ctx)
 	if err != nil {
 		return download.Item{}, err
 	}
 	owner := func(path string) string {
-		for _, existing := range items {
-			if reservationsClash(existing.Destination, path) {
-				return existing.ID
-			}
-		}
-		return ""
+		return view.owner(path, "")
 	}
 	if named {
 		destination, err = freeName(filepath.Dir(destination), filepath.Base(destination), func(p string) bool { return owner(p) != "" })
@@ -362,6 +359,7 @@ func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout 
 	if err != nil || !created {
 		return download.Item{}, err
 	}
+	m.noteDestinationLocked(item.ID, item.Destination)
 	m.log.Info("download added", "id", id)
 	m.publish(download.EventUpdated, item)
 	m.signal()
@@ -386,6 +384,30 @@ func (m *Manager) List(ctx context.Context) ([]download.Item, error) {
 	return m.listLocked(ctx)
 }
 
+// ListByStatus returns stored items matching any of the given statuses with
+// live progress applied, using the status index when the store supports it.
+func (m *Manager) ListByStatus(ctx context.Context, statuses ...download.Status) ([]download.Item, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var items []download.Item
+	for _, status := range statuses {
+		part, err := m.listByStatusLocked(ctx, status)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, part...)
+	}
+	for i := range items {
+		if j, ok := m.active[items[i].ID]; ok {
+			items[i].Completed, items[i].Total = j.progress()
+		}
+	}
+	return items, nil
+}
+
 // ListSnapshot returns a list and its position in the same sequence as
 // published events. Consumers can discard delayed events covered by the list.
 func (m *Manager) ListSnapshot(ctx context.Context) ([]download.Item, int64, error) {
@@ -399,8 +421,51 @@ func (m *Manager) ListSnapshot(ctx context.Context) ([]download.Item, int64, err
 	return items, m.sequence, nil
 }
 
+// GetMany returns stored items for the given IDs with live progress applied.
+// Missing IDs are omitted.
+func (m *Manager) GetMany(ctx context.Context, ids []string) ([]download.Item, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if batch, ok := m.repo.(batchGetStore); ok {
+		items, err := batch.GetPublicMany(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			if j, ok := m.active[items[i].ID]; ok {
+				items[i].Completed, items[i].Total = j.progress()
+			}
+		}
+		return items, nil
+	}
+	items := make([]download.Item, 0, len(ids))
+	for _, id := range ids {
+		item, err := m.repo.Get(ctx, id)
+		if errors.Is(err, download.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if j, ok := m.active[item.ID]; ok {
+			item.Completed, item.Total = j.progress()
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
 func (m *Manager) listLocked(ctx context.Context) ([]download.Item, error) {
-	items, err := m.repo.List(ctx)
+	var items []download.Item
+	var err error
+	if pub, ok := m.repo.(publicListStore); ok {
+		items, err = pub.ListPublic(ctx)
+	} else {
+		items, err = m.repo.List(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +688,7 @@ func (m *Manager) transitionLocked(ctx context.Context, id string, withHeaders b
 	if err := save(ctx, item); err != nil {
 		return err
 	}
+	m.noteDestinationLocked(item.ID, item.Destination)
 	if j := m.active[id]; j != nil {
 		if j.item.SpeedLimit != item.SpeedLimit {
 			j.limiter.SetLimit(limitOf(item.SpeedLimit))
@@ -658,6 +724,7 @@ func (m *Manager) Delete(ctx context.Context, id string, removeFiles bool) error
 	if err := m.repo.Delete(ctx, id); err != nil {
 		return err
 	}
+	m.noteDestinationDeletedLocked(id)
 	delete(m.retryAt, id)
 	m.publish(download.EventDeleted, item)
 	m.log.Info("download deleted", "id", id, "removeFiles", removeFiles)
@@ -725,7 +792,7 @@ func (m *Manager) Run(ctx context.Context) {
 func (m *Manager) requeueOrphans(ctx context.Context) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	items, err := m.repo.List(ctx)
+	items, err := m.listByStatusLocked(ctx, download.StatusRunning)
 	if err != nil {
 		m.log.Error("list downloads for recovery", "err", err)
 		return
@@ -747,9 +814,34 @@ func (m *Manager) requeueOrphans(ctx context.Context) {
 			m.log.Error("requeue interrupted download", "id", item.ID, "err", err)
 			continue
 		}
+		m.noteDestinationLocked(item.ID, item.Destination)
 		m.log.Info("requeued interrupted download", "id", item.ID)
 		m.publish(download.EventUpdated, item)
 	}
+}
+
+func (m *Manager) listByStatusLocked(ctx context.Context, status download.Status) ([]download.Item, error) {
+	if indexed, ok := m.repo.(statusListStore); ok {
+		return indexed.ListByStatus(ctx, status)
+	}
+	items, err := m.repo.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := items[:0]
+	for _, item := range items {
+		if item.Status == status {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+func (m *Manager) listActiveMagnetsLocked(ctx context.Context) ([]download.Item, error) {
+	if indexed, ok := m.repo.(activeMagnetStore); ok {
+		return indexed.ListActiveMagnets(ctx)
+	}
+	return m.repo.List(ctx)
 }
 
 // applySchedule sets the global speed limit in force at now and stops
@@ -785,16 +877,13 @@ func (m *Manager) schedule(ctx context.Context) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	items, err := m.repo.List(ctx) // ordered by creation
+	queued, err := m.listByStatusLocked(ctx, download.StatusQueued) // ordered by creation
 	if err != nil {
 		m.log.Error("list downloads for scheduling", "err", err)
 		return
 	}
-	queued := items[:0]
-	for _, item := range items {
-		if item.Status == download.StatusQueued {
-			queued = append(queued, item)
-		}
+	if len(queued) == 0 {
+		return
 	}
 	sort.SliceStable(queued, func(a, b int) bool { return queued[a].Priority > queued[b].Priority })
 
@@ -896,6 +985,7 @@ func (m *Manager) start(ctx context.Context, id string, s settings.Settings, now
 	if err := m.repo.Update(ctx, item); err != nil {
 		return err
 	}
+	m.noteDestinationLocked(item.ID, item.Destination)
 	workCtx, cancel := context.WithCancel(ctx)
 	j := &job{cancel: cancel, item: item, host: host, conns: conns, limiter: rate.NewLimiter(limitOf(item.SpeedLimit), limiterBurst)}
 	j.completed.Store(item.Completed)
@@ -1019,6 +1109,7 @@ func (m *Manager) recordRunResult(ctx context.Context, item download.Item) error
 	if err := save(ctx, item); err != nil {
 		return err
 	}
+	m.noteDestinationLocked(item.ID, item.Destination)
 	m.publishEvent(download.Event{Type: download.EventUpdated, Item: item, TaskCompleted: completed})
 	return nil
 }

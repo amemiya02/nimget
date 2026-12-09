@@ -45,6 +45,21 @@ const (
 	bufferSize     = 256 << 10
 )
 
+var transferBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, bufferSize)
+		return &buf
+	},
+}
+
+func getTransferBuf() *[]byte {
+	return transferBufPool.Get().(*[]byte)
+}
+
+func putTransferBuf(buf *[]byte) {
+	transferBufPool.Put(buf)
+}
+
 type Config struct {
 	// Connections per download: default 8, at most 32.
 	Connections int
@@ -489,6 +504,8 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 		if _, err := io.CopyN(io.Discard, resp.Body, 1); err != nil {
 			return probeInfo{}, retryable(fmt.Errorf("read probe body: %w", err))
 		}
+		var drain [1]byte
+		_, _ = resp.Body.Read(drain[:])
 		info.size, info.ranges = total, true
 		return info, nil
 	case http.StatusOK:

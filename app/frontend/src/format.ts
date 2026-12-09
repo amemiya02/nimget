@@ -30,18 +30,20 @@ export function eta(remaining: number, bps: number, t: T): string {
 
 export type FileKind = "video" | "audio" | "archive" | "image" | "document" | "program" | "file";
 
-const kinds: [FileKind, RegExp][] = [
-  ["video", /\.(mp4|mkv|mov|avi|webm|m4v|ts|flv|wmv)$/i],
-  ["audio", /\.(mp3|flac|wav|aac|m4a|ogg|opus)$/i],
-  ["archive", /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso)$/i],
-  ["image", /\.(png|jpe?g|gif|webp|svg|bmp|heic|avif)$/i],
-  ["document", /\.(pdf|docx?|xlsx?|pptx?|txt|md|epub|csv)$/i],
-  ["program", /\.(exe|msi|dmg|pkg|deb|rpm|appimage|apk)$/i],
-];
+const kindByExt: Record<string, FileKind> = {
+  mp4: "video", mkv: "video", mov: "video", avi: "video", webm: "video", m4v: "video", ts: "video", flv: "video", wmv: "video",
+  mp3: "audio", flac: "audio", wav: "audio", aac: "audio", m4a: "audio", ogg: "audio", opus: "audio",
+  zip: "archive", rar: "archive", "7z": "archive", tar: "archive", gz: "archive", tgz: "archive", bz2: "archive", xz: "archive", zst: "archive", iso: "archive",
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", svg: "image", bmp: "image", heic: "image", avif: "image",
+  pdf: "document", doc: "document", docx: "document", xls: "document", xlsx: "document", ppt: "document", pptx: "document", txt: "document", md: "document", epub: "document", csv: "document",
+  exe: "program", msi: "program", dmg: "program", pkg: "program", deb: "program", rpm: "program", appimage: "program", apk: "program",
+};
 
 /** fileKind groups a file name by extension for its icon. */
 export function fileKind(name: string): FileKind {
-  return kinds.find(([, re]) => re.test(name))?.[0] ?? "file";
+  const dot = name.lastIndexOf(".");
+  if (dot < 0 || dot === name.length - 1) return "file";
+  return kindByExt[name.slice(dot + 1).toLowerCase()] ?? "file";
 }
 
 /** baseName handles both / and \ separators. */

@@ -145,53 +145,94 @@ func (t magnetTree) openLeaf(parent *os.Root, leaf string, entry download.Magnet
 }
 
 func (t magnetTree) create(entries []download.MagnetEntry) error {
+	roots := map[string]*os.Root{"": t.root}
+	opened := make([]*os.Root, 0)
+	defer func() {
+		for i := len(opened) - 1; i >= 0; i-- {
+			_ = opened[i].Close()
+		}
+	}()
 	for i, entry := range entries {
-		err := t.visit(entry.Path, func(parent *os.Root, leaf string) error {
-			if entry.Directory {
-				if err := parent.Mkdir(leaf, 0o700); err != nil {
-					return err
-				}
-				actual, err := partialfile.InspectRooted(parent, leaf)
-				if err != nil {
-					return err
-				}
-				if !actual.Directory || actual.ID == "" {
-					return errors.New("could not identify a staged directory")
-				}
-				entry.ID = actual.ID
-				return nil
+		parentKey, leaf := path.Split(entry.Path)
+		parentKey = strings.TrimSuffix(parentKey, "/")
+		parent := roots[parentKey]
+		if parent == nil {
+			return errors.New("download directory ownership is unavailable")
+		}
+		if entry.Directory {
+			if err := parent.Mkdir(leaf, 0o700); err != nil {
+				return err
 			}
+			child, actual, err := partialfile.OpenRootedDirectory(parent, leaf)
+			if err != nil {
+				return err
+			}
+			if !actual.Directory || actual.ID == "" {
+				_ = child.Close()
+				return errors.New("could not identify a staged directory")
+			}
+			roots[entry.Path] = child
+			opened = append(opened, child)
+			entry.ID = actual.ID
+		} else {
 			file, actual, err := partialfile.OpenRooted(parent, leaf, true, true)
 			if err != nil {
 				return err
 			}
 			entry.ID = actual.ID
-			return file.Close()
-		})
+			if err := file.Close(); err != nil {
+				return err
+			}
+		}
 		entries[i], t.entries[entry.Path] = entry, entry
-		if err != nil {
+	}
+	for i := len(opened) - 1; i >= 0; i-- {
+		if err := partialfile.SyncRoot(opened[i]); err != nil {
 			return err
 		}
 	}
-	return t.sync(entries, true)
+	return partialfile.SyncRoot(t.root)
 }
 
 func (t magnetTree) sync(entries []download.MagnetEntry, files bool) error {
-	for i := len(entries) - 1; i >= 0; i-- {
-		entry := entries[i]
-		if entry.Directory {
-			if err := t.withDirectory(entry.Path, partialfile.SyncRoot); err != nil {
-				return err
-			}
-		} else if files {
-			file, err := t.openFile(entry.Path, true)
-			if err != nil {
-				return err
-			}
-			if err := errors.Join(file.Sync(), file.Close()); err != nil {
-				return err
+	byParent := make(map[string][]download.MagnetEntry)
+	for _, entry := range entries {
+		parentKey, _ := path.Split(entry.Path)
+		parentKey = strings.TrimSuffix(parentKey, "/")
+		byParent[parentKey] = append(byParent[parentKey], entry)
+	}
+	var walk func(root *os.Root, dirKey string) error
+	walk = func(root *os.Root, dirKey string) error {
+		for _, entry := range byParent[dirKey] {
+			_, leaf := path.Split(entry.Path)
+			if entry.Directory {
+				if entry.ID == "" {
+					return errors.New("download directory ownership is unavailable")
+				}
+				child, actual, err := partialfile.OpenRootedDirectory(root, leaf)
+				if err != nil {
+					return err
+				}
+				if actual.ID != entry.ID {
+					_ = child.Close()
+					return errors.New("an owned download directory was replaced")
+				}
+				err = walk(child, entry.Path)
+				_ = child.Close()
+				if err != nil {
+					return err
+				}
+			} else if files {
+				file, err := t.openLeaf(root, leaf, entry, true)
+				if err != nil {
+					return err
+				}
+				if err := errors.Join(file.Sync(), file.Close()); err != nil {
+					return err
+				}
 			}
 		}
+		return partialfile.SyncRoot(root)
 	}
-	return partialfile.SyncRoot(t.root)
+	return walk(t.root, "")
 }

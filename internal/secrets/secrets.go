@@ -25,6 +25,8 @@ const (
 	prefix  = "sealed:v1:"
 )
 
+var prefixBytes = []byte(prefix)
+
 // ErrUnreadable reports a sealed value whose key is gone.
 var ErrUnreadable = errors.New("sealed value cannot be opened with this key")
 
@@ -120,11 +122,12 @@ func (s *Sealer) Seal(plaintext string) (string, error) {
 	if plaintext == "" {
 		return "", nil
 	}
-	nonce := make([]byte, s.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
+	nonceSize := s.aead.NonceSize()
+	buf := make([]byte, nonceSize, nonceSize+len(plaintext)+s.aead.Overhead())
+	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
-	sealed := s.aead.Seal(nonce, nonce, []byte(plaintext), []byte(prefix))
+	sealed := s.aead.Seal(buf, buf, []byte(plaintext), prefixBytes)
 	return prefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
@@ -136,10 +139,11 @@ func (s *Sealer) Open(value string) (string, error) {
 		return value, nil
 	}
 	data, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(data) < s.aead.NonceSize() {
+	nonceSize := s.aead.NonceSize()
+	if err != nil || len(data) < nonceSize {
 		return "", ErrUnreadable
 	}
-	plain, err := s.aead.Open(nil, data[:s.aead.NonceSize()], data[s.aead.NonceSize():], []byte(prefix))
+	plain, err := s.aead.Open(data[nonceSize:nonceSize], data[:nonceSize], data[nonceSize:], prefixBytes)
 	if err != nil {
 		return "", ErrUnreadable
 	}

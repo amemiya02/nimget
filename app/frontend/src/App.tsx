@@ -48,7 +48,7 @@ import { CountdownDialog, DeleteDialog, ReauthDialog } from "./dialogs";
 import Sparkline from "./Sparkline";
 import { baseName, bytes, eta, fileKind, looksLikeCurl, looksLikeURL, speed, taskName, taskStatus, type FileKind } from "./format";
 import { I18n, resolveLang, translator, useI18n, type T } from "./i18n";
-import { useQueue } from "./useQueue";
+import { QueueStore, useQueue, useQueueItem, useQueueRow, useQueueSpeed } from "./useQueue";
 import { useDownloadFiles } from "./useDownloadFiles";
 import { taskFailure } from "./taskFailure";
 import { Menu, Modal, type MenuEntry } from "./ui";
@@ -163,7 +163,7 @@ function Shell() {
   const fail = useCallback((err: unknown) => setToast({ kind: "error", text: message(err) }), []);
   const ok = useCallback((text: string) => setToast({ kind: "ok", text }), []);
 
-  const { items, samples, history, reload } = useQueue(fail);
+  const { store: queue, structure, reload } = useQueue(fail);
 
   function openSettings() {
     setUpdateCheck((check) => check.status === "checking" ? check : { status: "idle" });
@@ -272,18 +272,22 @@ function Shell() {
       .finally(() => setConverting(null));
   }, [ok, fail, t]);
 
-  // RFC 3339 strings with trimmed fractions do not sort as text.
-  const all = useMemo(() => [...items.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), [items]);
-  const counts = useMemo(() => Object.fromEntries(filters.map((f) => [f.id, all.filter((i) => matches(i, f.id)).length])) as Record<Filter, number>, [all]);
+  const counts = structure.counts;
   const q = query.trim().toLowerCase();
-  const rows = useMemo(
-    () => all.filter((i) => matches(i, filter) && (!q || taskName(i).toLowerCase().includes(q) || i.url.toLowerCase().includes(q))),
-    [all, filter, q],
-  );
+  const rows = useMemo(() => {
+    if (filter === "all" && !q) return structure.orderedItems;
+    const out: Item[] = [];
+    for (const entry of structure.ordered) {
+      if (matches(entry.item, filter) && (!q || entry.nameLower.includes(q) || entry.urlLower.includes(q))) {
+        out.push(entry.item);
+      }
+    }
+    return out;
+  }, [structure, filter, q]);
   const lastPage = Math.max(0, Math.ceil(rows.length / tasksPerPage) - 1);
   const page = Math.min(pageIndex, lastPage);
   const pageStart = page * tasksPerPage;
-  const pageRows = rows.slice(pageStart, pageStart + tasksPerPage);
+  const pageRows = useMemo(() => rows.slice(pageStart, pageStart + tasksPerPage), [rows, pageStart]);
   useLayoutEffect(() => {
     if (listElement.current) listElement.current.scrollTop = 0;
     if (rowToFocus.current) {
@@ -312,8 +316,7 @@ function Shell() {
     setSelectedTaskIDs(new Set());
   };
   const current = selected && selectedTasks.length === 0 ? pageRows.find((item) => item.id === selected) : undefined;
-  const totalSpeed = history[history.length - 1] ?? 0;
-  const details = detailsId ? items.get(detailsId) : undefined;
+  const details = detailsId ? structure.byID.get(detailsId) : undefined;
   const missingFile = useDownloadFiles(pageRows, details);
   const fileNotice = useCallback((item: Item) => {
     const file = missingFile(item);
@@ -383,55 +386,57 @@ function Shell() {
 
   // Keyboard: ⌘/Ctrl+N add, ⌘/Ctrl+, settings, ⌘/Ctrl+F search, arrows move
   // the selection, Space pauses or resumes, Enter opens, Delete removes.
-  useLayoutEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (modalOpen || contextItem || e.defaultPrevented || e.isComposing) return;
-      const target = e.target instanceof HTMLElement ? e.target : null;
-      if (target?.isContentEditable || target?.closest("input, textarea, select")) {
-        if (e.key === "Escape" && target === search.current) target.blur();
-        return;
-      }
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      if (mod && e.key.toLowerCase() === "n") {
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  onKeyRef.current = (e: KeyboardEvent) => {
+    if (modalOpen || contextItem || e.defaultPrevented || e.isComposing) return;
+    const target = e.target instanceof HTMLElement ? e.target : null;
+    if (target?.isContentEditable || target?.closest("input, textarea, select")) {
+      if (e.key === "Escape" && target === search.current) target.blur();
+      return;
+    }
+    const mod = isMac ? e.metaKey : e.ctrlKey;
+    if (mod && e.key.toLowerCase() === "n") {
+      e.preventDefault();
+      setAdding({});
+    } else if (mod && e.key === ",") {
+      e.preventDefault();
+      openSettings();
+    } else if (mod && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      search.current?.focus();
+    } else if (target?.closest("button, a, summary")) {
+      // Keep the native keyboard behavior of focused controls.
+      return;
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const i = pageRows.findIndex((r) => r.id === selected);
+      const offset = e.key === "ArrowDown" ? 1 : -1;
+      const nextIndex = i < 0 ? pageStart : Math.max(0, Math.min(rows.length - 1, pageStart + i + offset));
+      const next = rows[nextIndex];
+      if (next) {
         e.preventDefault();
-        setAdding({});
-      } else if (mod && e.key === ",") {
-        e.preventDefault();
-        openSettings();
-      } else if (mod && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        search.current?.focus();
-      } else if (target?.closest("button, a, summary")) {
-        // Keep the native keyboard behavior of focused controls.
-        return;
-      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const i = pageRows.findIndex((r) => r.id === selected);
-        const offset = e.key === "ArrowDown" ? 1 : -1;
-        const nextIndex = i < 0 ? pageStart : Math.max(0, Math.min(rows.length - 1, pageStart + i + offset));
-        const next = rows[nextIndex];
-        if (next) {
-          e.preventDefault();
-          setSelected(next.id);
-          const nextPage = Math.floor(nextIndex / tasksPerPage);
-          if (nextPage === page) document.getElementById(taskRowId(next.id))?.focus();
-          else {
-            rowToFocus.current = next.id;
-            setPageIndex(nextPage);
-          }
+        setSelected(next.id);
+        const nextPage = Math.floor(nextIndex / tasksPerPage);
+        if (nextPage === page) document.getElementById(taskRowId(next.id))?.focus();
+        else {
+          rowToFocus.current = next.id;
+          setPageIndex(nextPage);
         }
-      } else if (current && e.key === " ") {
-        e.preventDefault();
-        if (current.status === Status.StatusPaused) run(() => Desktop.Resume(current.id))();
-        else if (current.status === Status.StatusRunning || current.status === Status.StatusQueued) run(() => Desktop.Pause(current.id))();
-      } else if (current && (e.key === "Delete" || (isMac && e.key === "Backspace" && e.metaKey))) {
-        setDeleting(current);
-      } else if (current && e.key === "Enter") {
-        openTask(current);
       }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
+    } else if (current && e.key === " ") {
+      e.preventDefault();
+      if (current.status === Status.StatusPaused) run(() => Desktop.Resume(current.id))();
+      else if (current.status === Status.StatusRunning || current.status === Status.StatusQueued) run(() => Desktop.Pause(current.id))();
+    } else if (current && (e.key === "Delete" || (isMac && e.key === "Backspace" && e.metaKey))) {
+      setDeleting(current);
+    } else if (current && e.key === "Enter") {
+      openTask(current);
+    }
+  };
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => onKeyRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 
   const dropText = (e: React.DragEvent) => {
     const text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
@@ -495,11 +500,9 @@ function Shell() {
         </nav>
         <div className="grow" />
         <SpeedCard
-          running={all.filter((i) => i.status === Status.StatusRunning)}
-          queued={all.filter((i) => i.status === Status.StatusQueued).length}
-          rate={(id) => samples.current.get(id)?.bps ?? 0}
-          bps={totalSpeed}
-          history={history}
+          queue={queue}
+          runningIDs={structure.runningIDs}
+          queued={structure.queuedCount}
         />
         <div className="nav">
           {state?.canCheckUpdates && (
@@ -623,7 +626,7 @@ function Shell() {
         )}
         <div ref={listElement} className="list" onMouseDown={(e) => e.target === e.currentTarget && setSelected(null)}>
           {rows.length === 0 ? (
-            <Empty all={all.length} query={query} onAdd={() => setAdding({})} />
+            <Empty all={counts.all} query={query} onAdd={() => setAdding({})} />
           ) : (
             <>
             <div className="task-columns" aria-hidden="true">
@@ -638,9 +641,9 @@ function Shell() {
               {pageRows.map((item) => (
                 <Row
                   key={item.id}
+                  queue={queue}
                   item={item}
                   fileNotice={fileNotice(item)}
-                  bps={samples.current.get(item.id)?.bps ?? 0}
                   current={current?.id === item.id}
                   checked={selectedTaskIDs.has(item.id)}
                   onCheck={checkTask}
@@ -818,21 +821,22 @@ function Shell() {
           }}
         />
       )}
-      {deleting && <DeleteDialog item={items.get(deleting.id) ?? deleting} onClose={() => setDeleting(null)} onError={fail} focusFallback={focusSearch} />}
+      {deleting && <DeleteDialog item={structure.byID.get(deleting.id) ?? deleting} onClose={() => setDeleting(null)} onError={fail} focusFallback={focusSearch} />}
       {details && (
-        <TaskDetailsDialog
+        <LiveTaskDetailsDialog
           key={details.id}
-          item={details}
+          queue={queue}
+          fallback={details}
           fileNotice={fileNotice(details)}
           focusFallback={focusSearch}
           onClose={() => setDetailsId(null)}
           onRecover={() => {
             setDetailsId(null);
-            setReauth(details);
+            setReauth(queue.getItem(details.id) ?? details);
           }}
         />
       )}
-      {reauth && <ReauthDialog item={items.get(reauth.id) ?? reauth} onClose={() => setReauth(null)} focusFallback={focusSearch} />}
+      {reauth && <ReauthDialog item={structure.byID.get(reauth.id) ?? reauth} onClose={() => setReauth(null)} focusFallback={focusSearch} />}
     </div>
   );
 }
@@ -850,10 +854,37 @@ function taskRowId(id: string) {
   return "task-row-" + id;
 }
 
-const Row = memo(function Row({
-  item,
+function LiveTaskDetailsDialog({
+  queue,
+  fallback,
   fileNotice,
-  bps,
+  focusFallback,
+  onClose,
+  onRecover,
+}: {
+  queue: QueueStore;
+  fallback: Item;
+  fileNotice?: string;
+  focusFallback: () => void;
+  onClose: () => void;
+  onRecover: () => void;
+}) {
+  const live = useQueueItem(queue, fallback.id) ?? fallback;
+  return (
+    <TaskDetailsDialog
+      item={live}
+      fileNotice={fileNotice}
+      focusFallback={focusFallback}
+      onClose={onClose}
+      onRecover={onRecover}
+    />
+  );
+}
+
+const Row = memo(function Row({
+  queue,
+  item: baseItem,
+  fileNotice,
   current,
   checked,
   onCheck,
@@ -866,9 +897,9 @@ const Row = memo(function Row({
   onContext,
   onRemovedFocus,
 }: {
+  queue: QueueStore;
   item: Item;
   fileNotice?: string;
-  bps: number;
   current: boolean;
   checked: boolean;
   onCheck: (id: string, checked: boolean) => void;
@@ -881,6 +912,7 @@ const Row = memo(function Row({
   onContext: (id: string, x: number, y: number, trigger: HTMLElement) => void;
   onRemovedFocus: () => void;
 }) {
+  const { item, bps } = useQueueRow(queue, baseItem.id, baseItem);
   const { t, lang } = useI18n();
   const { ref } = useFocusFallbackOnRemove<HTMLLIElement>(onRemovedFocus);
   const name = taskName(item);
@@ -892,7 +924,12 @@ const Row = memo(function Row({
   const showBar = running || item.status === Status.StatusPaused || (item.status !== Status.StatusCompleted && item.completed > 0);
   const nameId = taskRowId(item.id) + "-name";
   // Two quick actions on the row; the rest are in the menu.
-  const quick = actions(item).filter((a) => !a.danger).slice(0, 2);
+  const quick = useMemo(
+    () => actions(item).filter((a) => !a.danger).slice(0, 2),
+    // Progress updates only change completed/total; actions depend on status and metadata.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [actions, item.id, item.status, item.duplicateOf, item.recovery, item.sourceKind, item.destination, fileNotice, converting],
+  );
   return (
     <li
       ref={ref}
@@ -981,9 +1018,10 @@ const Row = memo(function Row({
 });
 
 /** SpeedCard is a compact status line when idle and a live readout while downloading. */
-function SpeedCard({ running, queued, rate, bps, history }: { running: Item[]; queued: number; rate: (id: string) => number; bps: number; history: number[] }) {
+const SpeedCard = memo(function SpeedCard({ queue, runningIDs, queued }: { queue: QueueStore; runningIDs: string[]; queued: number }) {
   const { t } = useI18n();
-  if (running.length === 0) {
+  const { bps, history } = useQueueSpeed(queue);
+  if (runningIDs.length === 0) {
     return (
       <div className="speed-card idle">
         <span className="speed-icon">{queued > 0 ? <Hourglass size={15} /> : <Gauge size={15} />}</span>
@@ -995,15 +1033,27 @@ function SpeedCard({ running, queued, rate, bps, history }: { running: Item[]; q
     );
   }
   // Everything is done when the slowest download is; that needs every size and rate.
-  const secs = running.map((i) => (i.total > 0 && rate(i.id) > 0 ? (i.total - i.completed) / rate(i.id) : NaN));
-  const left = secs.every(Number.isFinite) ? eta(Math.max(...secs), 1, t) : "";
+  let maxSecs = 0;
+  let allFinite = true;
+  for (const id of runningIDs) {
+    const i = queue.getItem(id);
+    const rate = queue.getRate(id);
+    if (i && i.total > 0 && rate > 0) {
+      const s = (i.total - i.completed) / rate;
+      if (s > maxSecs) maxSecs = s;
+    } else {
+      allFinite = false;
+      break;
+    }
+  }
+  const left = allFinite ? eta(maxSecs, 1, t) : "";
   const [value, unit] = bps > 0 ? speed(bps).split(" ") : ["", ""];
   return (
     <div className="speed-card">
       <div className="speed-top">
         <span className="speed-live">
           <span className="live-dot" />
-          {t("speed.downloading", { n: running.length })}
+          {t("speed.downloading", { n: runningIDs.length })}
         </span>
         {queued > 0 && <span className="speed-queued">{t("speed.queued", { n: queued })}</span>}
       </div>
@@ -1019,7 +1069,7 @@ function SpeedCard({ running, queued, rate, bps, history }: { running: Item[]; q
       {left && <div className="speed-eta">{t("row.left", { t: left })}</div>}
     </div>
   );
-}
+});
 
 /** Note is the line under a file name: what went wrong, or how much has arrived. */
 function Note({ item, t }: { item: Item; t: T }) {
@@ -1032,6 +1082,18 @@ function Note({ item, t }: { item: Item; t: T }) {
   return null;
 }
 
+const timeFmtCache = new Map<string, Intl.DateTimeFormat>();
+const dateFmtCache = new Map<string, Intl.DateTimeFormat>();
+
+function getFormatter(cache: Map<string, Intl.DateTimeFormat>, lang: string, options: Intl.DateTimeFormatOptions) {
+  let fmt = cache.get(lang);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(lang, options);
+    cache.set(lang, fmt);
+  }
+  return fmt;
+}
+
 /** arrival is the board's "arrives" column: time left while running, or when a download finished. */
 function arrival(item: Item, bps: number, t: T, lang: string): string {
   if (item.status === Status.StatusRunning) {
@@ -1041,8 +1103,12 @@ function arrival(item: Item, bps: number, t: T, lang: string): string {
   if (item.status !== Status.StatusCompleted) return "";
   const at = new Date(item.updatedAt);
   if (Number.isNaN(at.getTime())) return "";
-  const sameDay = at.toDateString() === new Date().toDateString();
-  return new Intl.DateTimeFormat(lang, sameDay ? { hour: "2-digit", minute: "2-digit" } : { month: "short", day: "numeric" }).format(at);
+  const now = new Date();
+  const sameDay = at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
+  const fmt = sameDay
+    ? getFormatter(timeFmtCache, lang, { hour: "2-digit", minute: "2-digit" })
+    : getFormatter(dateFmtCache, lang, { month: "short", day: "numeric" });
+  return fmt.format(at);
 }
 
 function Empty({ all, query, onAdd }: { all: number; query: string; onAdd: () => void }) {

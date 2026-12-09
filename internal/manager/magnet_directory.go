@@ -58,7 +58,7 @@ func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manif
 
 func directoryStorage(manifest magnet.Manifest, tree magnetTree, entries []download.MagnetEntry, fresh bool) magnet.StagedPayload {
 	return magnet.NewDirectoryStorage(manifest, tree.openFile, func() error {
-		return tree.sync(entries, true)
+		return tree.sync(entries, false)
 	}, tree.root.Close, !fresh)
 }
 
@@ -93,23 +93,45 @@ func (t magnetTree) checkLayout() error {
 	// A mismatch in either direction prevents publishing a tree containing
 	// files or directories added to the staging area by another process.
 	var seen int
-	check := func(root *os.Root, prefix string) error {
+	var check func(root *os.Root, prefix string) error
+	check = func(root *os.Root, prefix string) error {
 		listing, err := root.Open(".")
 		if err != nil {
 			return err
 		}
-		defer listing.Close()
 		files, err := listing.ReadDir(-1)
+		_ = listing.Close()
 		if err != nil {
 			return err
 		}
 		for _, file := range files {
-			entry := t.entries[prefix+file.Name()]
+			rel := prefix + file.Name()
+			entry := t.entries[rel]
+			if entry.ID == "" {
+				return errors.New("the download directory layout changed")
+			}
+			if entry.Directory {
+				child, actual, err := partialfile.OpenRootedDirectory(root, file.Name())
+				if err != nil {
+					return err
+				}
+				if actual.ID != entry.ID || !actual.Directory {
+					_ = child.Close()
+					return errors.New("the download directory layout changed")
+				}
+				seen++
+				err = check(child, rel+"/")
+				_ = child.Close()
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			actual, err := partialfile.InspectRooted(root, file.Name())
 			if err != nil {
 				return err
 			}
-			if entry.ID == "" || actual.ID != entry.ID || actual.Directory != entry.Directory {
+			if actual.ID != entry.ID || actual.Directory {
 				return errors.New("the download directory layout changed")
 			}
 			seen++
@@ -118,13 +140,6 @@ func (t magnetTree) checkLayout() error {
 	}
 	if err := check(t.root, ""); err != nil {
 		return err
-	}
-	for rel, entry := range t.entries {
-		if entry.Directory {
-			if err := t.withDirectory(rel, func(root *os.Root) error { return check(root, rel+"/") }); err != nil {
-				return err
-			}
-		}
 	}
 	if seen != len(t.entries) {
 		return errors.New("the download directory layout changed")

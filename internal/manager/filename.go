@@ -174,11 +174,19 @@ func freeName(dir, name string, taken func(string) bool) (string, error) {
 			continue
 		}
 		free := true
-		for _, p := range append([]string{dest}, helperPaths(dest)...) {
-			if _, err := os.Lstat(p); err == nil {
-				free = false
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return "", fmt.Errorf("check destination: %w", err)
+		if _, err := os.Lstat(dest); err == nil {
+			free = false
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("check destination: %w", err)
+		}
+		if free {
+			for _, suffix := range helperSuffixes {
+				if _, err := os.Lstat(dest + suffix); err == nil {
+					free = false
+					break
+				} else if !errors.Is(err, fs.ErrNotExist) {
+					return "", fmt.Errorf("check destination: %w", err)
+				}
 			}
 		}
 		if free {

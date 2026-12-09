@@ -14,6 +14,9 @@ func newProbeClient(proxy proxyFunc) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = proxy
 	transport.DisableCompression = true
+	transport.MaxIdleConnsPerHost = 16
+	transport.ReadBufferSize = 256 << 10
+	transport.WriteBufferSize = 32 << 10
 	return &http.Client{Transport: transport}
 }
 
@@ -31,6 +34,8 @@ func newSegmentClient(workers int, proxy proxyFunc) *http.Client {
 	transport.ForceAttemptHTTP2 = false
 	transport.MaxConnsPerHost = workers
 	transport.MaxIdleConnsPerHost = workers
+	transport.ReadBufferSize = 256 << 10
+	transport.WriteBufferSize = 32 << 10
 	transport.DisableCompression = true
 	return &http.Client{Transport: transport}
 }

@@ -22,7 +22,11 @@ func (s *SQLite) UpdateMagnetOwnership(ctx context.Context, owner download.Item,
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.destVersion.Add(1)
+	return nil
 }
 
 func (s *SQLite) UpdateMagnetTrackers(ctx context.Context, id string, trackers []string) error {
@@ -97,5 +101,9 @@ func (s *SQLite) UpdateMagnetCheckpoint(ctx context.Context, item download.Item)
 	if item.Magnet != nil {
 		metadata = item.Magnet.Metadata
 	}
-	return s.update(ctx, conn, item, nil, nil, metadata)
+	if err := s.update(ctx, conn, item, nil, nil, metadata); err != nil {
+		return err
+	}
+	s.destVersion.Add(1)
+	return nil
 }

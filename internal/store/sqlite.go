@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/amemiya02/nimget/internal/download"
@@ -21,8 +22,20 @@ import (
 var ErrNotFound = download.ErrNotFound
 
 type SQLite struct {
-	db     *sql.DB
-	sealer *secrets.Sealer
+	db          *sql.DB
+	sealer      *secrets.Sealer
+	destVersion atomic.Uint64
+
+	stmtGet               *sql.Stmt
+	stmtCreate            *sql.Stmt
+	stmtUpdate            *sql.Stmt
+	stmtUpdateProgress    *sql.Stmt
+	stmtDelete            *sql.Stmt
+	stmtList              *sql.Stmt
+	stmtListPublic        *sql.Stmt
+	stmtListByStatus      *sql.Stmt
+	stmtListActiveMagnets *sql.Stmt
+	stmtListDestinations  *sql.Stmt
 }
 
 // Open opens the database, sealing request headers and site credentials with
@@ -41,7 +54,41 @@ func Open(path string, sealer *secrets.Sealer) (*SQLite, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &SQLite{db: db, sealer: sealer}, nil
+	s := &SQLite{db: db, sealer: sealer}
+	if err := s.prepareStatements(); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *SQLite) prepareStatements() error {
+	stmts := []struct {
+		dst   **sql.Stmt
+		query string
+	}{
+		{&s.stmtGet, `SELECT ` + itemColumns + `, magnet_metadata FROM downloads WHERE id = ?`},
+		{&s.stmtCreate, `INSERT INTO downloads (` + itemColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`},
+		{&s.stmtUpdate, `UPDATE downloads SET url = ?, destination = ?, status = ?, completed = ?, total = ?, error = ?,
+priority = ?, connections = ?, speed_limit = ?, checksum = ?, updated_at = ?, recovery = ?, failure = ?,
+headers = COALESCE(?, headers), website_session = COALESCE(?, website_session),
+source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALESCE(?, magnet_metadata) WHERE id = ?`},
+		{&s.stmtUpdateProgress, `UPDATE downloads SET completed = ?, total = ? WHERE id = ? AND status = ?`},
+		{&s.stmtDelete, `DELETE FROM downloads WHERE id = ?`},
+		{&s.stmtList, `SELECT ` + itemColumns + `, NULL FROM downloads ORDER BY created_at, id`},
+		{&s.stmtListPublic, `SELECT ` + publicItemColumns + ` FROM downloads ORDER BY created_at, id`},
+		{&s.stmtListByStatus, `SELECT ` + itemColumns + `, NULL FROM downloads WHERE status = ? ORDER BY created_at, id`},
+		{&s.stmtListActiveMagnets, `SELECT ` + itemColumns + `, NULL FROM downloads WHERE source_kind = ? AND status != ? ORDER BY created_at, id`},
+		{&s.stmtListDestinations, `SELECT id, destination FROM downloads WHERE destination != ''`},
+	}
+	for _, st := range stmts {
+		prepared, err := s.db.Prepare(st.query)
+		if err != nil {
+			return fmt.Errorf("prepare SQLite statement: %w", err)
+		}
+		*st.dst = prepared
+	}
+	return nil
 }
 
 // migrations run in order; PRAGMA user_version records how many have run.
@@ -91,6 +138,8 @@ ALTER TABLE downloads ADD COLUMN name TEXT NOT NULL DEFAULT '';
 ALTER TABLE downloads ADD COLUMN magnet_state TEXT NOT NULL DEFAULT '';
 ALTER TABLE downloads ADD COLUMN magnet_trackers TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE downloads ADD COLUMN magnet_metadata BLOB;`,
+	`CREATE INDEX IF NOT EXISTS downloads_status_created_at ON downloads(status, created_at, id);
+CREATE INDEX IF NOT EXISTS downloads_source_kind_status ON downloads(source_kind, status, created_at, id);`,
 }
 
 func migrate(db *sql.DB) error {
@@ -122,14 +171,32 @@ func migrate(db *sql.DB) error {
 }
 
 func (s *SQLite) Close() error {
+	for _, st := range []*sql.Stmt{
+		s.stmtGet, s.stmtCreate, s.stmtUpdate, s.stmtUpdateProgress, s.stmtDelete,
+		s.stmtList, s.stmtListPublic, s.stmtListByStatus, s.stmtListActiveMagnets, s.stmtListDestinations,
+	} {
+		if st != nil {
+			_ = st.Close()
+		}
+	}
 	if err := s.db.Close(); err != nil {
 		return fmt.Errorf("close SQLite database: %w", err)
 	}
 	return nil
 }
 
+// DestinationVersion increments whenever a download row is created, updated,
+// or deleted through this store.
+func (s *SQLite) DestinationVersion() uint64 {
+	return s.destVersion.Load()
+}
+
 func (s *SQLite) Create(ctx context.Context, item download.Item) error {
-	return s.create(ctx, s.db, item)
+	if err := s.create(ctx, s.db, item); err != nil {
+		return err
+	}
+	s.destVersion.Add(1)
+	return nil
 }
 
 type executor interface {
@@ -155,10 +222,15 @@ func (s *SQLite) create(ctx context.Context, db executor, item download.Item) er
 	}
 	const query = `INSERT INTO downloads (` + itemColumns + `)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err = db.ExecContext(ctx, query, item.ID, item.URL, item.Destination, item.Status,
+	args := []any{item.ID, item.URL, item.Destination, item.Status,
 		item.Completed, item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum, headers,
 		item.CreatedAt.Format(time.RFC3339Nano), item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, websiteSession,
-		item.SourceKind, item.Phase, item.Name, magnetState, trackers)
+		item.SourceKind, item.Phase, item.Name, magnetState, trackers}
+	if db == s.db && s.stmtCreate != nil {
+		_, err = s.stmtCreate.ExecContext(ctx, args...)
+	} else {
+		_, err = db.ExecContext(ctx, query, args...)
+	}
 	if err != nil {
 		return fmt.Errorf("create download %s: %w", item.ID, err)
 	}
@@ -168,10 +240,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 const itemColumns = `id, url, destination, status, completed, total, error, priority, connections, speed_limit, checksum, headers,
 created_at, updated_at, recovery, failure, website_session, source_kind, phase, name, magnet_state, magnet_trackers`
 
+const publicItemColumns = `id, url, destination, status, completed, total, error, priority, connections, speed_limit, checksum,
+created_at, updated_at, recovery, failure, source_kind, phase, name, magnet_state`
+
 func (s *SQLite) Get(ctx context.Context, id string) (download.Item, error) {
-	const query = `SELECT ` + itemColumns + `, magnet_metadata
-FROM downloads WHERE id = ?`
-	item, err := s.scanItem(s.db.QueryRowContext(ctx, query, id))
+	item, err := s.scanItem(s.stmtGet.QueryRowContext(ctx, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return download.Item{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
@@ -182,17 +255,120 @@ FROM downloads WHERE id = ?`
 }
 
 func (s *SQLite) List(ctx context.Context) ([]download.Item, error) {
-	const query = `SELECT ` + itemColumns + `, NULL
-FROM downloads ORDER BY created_at, id`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.stmtList.QueryContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list downloads: %w", err)
 	}
 	defer rows.Close()
+	return s.scanItems(rows)
+}
 
-	items := make([]download.Item, 0)
+// ListPublic returns all downloads without decrypting sealed secrets (headers,
+// website sessions, and tracker hints) that never leave the service boundary.
+func (s *SQLite) ListPublic(ctx context.Context) ([]download.Item, error) {
+	rows, err := s.stmtListPublic.QueryContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list downloads: %w", err)
+	}
+	defer rows.Close()
+	return s.scanPublicItems(rows)
+}
+
+// ListByStatus returns downloads in the given status, ordered by creation.
+func (s *SQLite) ListByStatus(ctx context.Context, status download.Status) ([]download.Item, error) {
+	rows, err := s.stmtListByStatus.QueryContext(ctx, status)
+	if err != nil {
+		return nil, fmt.Errorf("list %s downloads: %w", status, err)
+	}
+	defer rows.Close()
+	return s.scanItems(rows)
+}
+
+// ListActiveMagnets returns unfinished magnet downloads, ordered by creation.
+func (s *SQLite) ListActiveMagnets(ctx context.Context) ([]download.Item, error) {
+	rows, err := s.stmtListActiveMagnets.QueryContext(ctx, download.SourceMagnet, download.StatusCompleted)
+	if err != nil {
+		return nil, fmt.Errorf("list active magnets: %w", err)
+	}
+	defer rows.Close()
+	return s.scanItems(rows)
+}
+
+// ListDestinations returns the ID and destination of every reserved download.
+func (s *SQLite) ListDestinations(ctx context.Context) ([]download.DestinationEntry, error) {
+	rows, err := s.stmtListDestinations.QueryContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list destinations: %w", err)
+	}
+	defer rows.Close()
+	out := make([]download.DestinationEntry, 0, 64)
+	for rows.Next() {
+		var entry download.DestinationEntry
+		if err := rows.Scan(&entry.ID, &entry.Destination); err != nil {
+			return nil, fmt.Errorf("scan destination: %w", err)
+		}
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate destinations: %w", err)
+	}
+	return out, nil
+}
+
+// GetPublicMany fetches up to len(ids) items in batched queries without
+// decrypting sealed credentials.
+func (s *SQLite) GetPublicMany(ctx context.Context, ids []string) ([]download.Item, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	const batchSize = 500
+	items := make([]download.Item, 0, len(ids))
+	for start := 0; start < len(ids); start += batchSize {
+		chunk := ids[start:min(start+batchSize, len(ids))]
+		var b strings.Builder
+		b.WriteString(`SELECT ` + publicItemColumns + ` FROM downloads WHERE id IN (`)
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('?')
+			args[i] = id
+		}
+		b.WriteByte(')')
+		rows, err := s.db.QueryContext(ctx, b.String(), args...)
+		if err != nil {
+			return nil, fmt.Errorf("get downloads: %w", err)
+		}
+		part, err := s.scanPublicItems(rows)
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, part...)
+	}
+	return items, nil
+}
+
+func (s *SQLite) scanItems(rows *sql.Rows) ([]download.Item, error) {
+	items := make([]download.Item, 0, 32)
 	for rows.Next() {
 		item, err := s.scanItem(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan download: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate downloads: %w", err)
+	}
+	return items, nil
+}
+
+func (s *SQLite) scanPublicItems(rows *sql.Rows) ([]download.Item, error) {
+	items := make([]download.Item, 0, 32)
+	for rows.Next() {
+		item, err := s.scanPublicItem(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan download: %w", err)
 		}
@@ -233,14 +409,26 @@ func (s *SQLite) update(ctx context.Context, db executor, item download.Item, he
 priority = ?, connections = ?, speed_limit = ?, checksum = ?, updated_at = ?, recovery = ?, failure = ?,
 headers = COALESCE(?, headers), website_session = COALESCE(?, website_session),
 source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALESCE(?, magnet_metadata) WHERE id = ?`
-	result, err := db.ExecContext(ctx, query, item.URL, item.Destination, item.Status, item.Completed,
+	args := []any{item.URL, item.Destination, item.Status, item.Completed,
 		item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum,
 		item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, headers, websiteSession,
-		item.SourceKind, item.Phase, item.Name, magnetState, metadata, item.ID)
+		item.SourceKind, item.Phase, item.Name, magnetState, metadata, item.ID}
+	var result sql.Result
+	if db == s.db && s.stmtUpdate != nil {
+		result, err = s.stmtUpdate.ExecContext(ctx, args...)
+	} else {
+		result, err = db.ExecContext(ctx, query, args...)
+	}
 	if err != nil {
 		return fmt.Errorf("update download %s: %w", item.ID, err)
 	}
-	return affected(result, item.ID)
+	if err := affected(result, item.ID); err != nil {
+		return err
+	}
+	if db == s.db {
+		s.destVersion.Add(1)
+	}
+	return nil
 }
 
 func affected(result sql.Result, id string) error {
@@ -255,15 +443,14 @@ func affected(result sql.Result, id string) error {
 }
 
 func (s *SQLite) UpdateProgress(ctx context.Context, id string, completed, total int64) error {
-	const query = `UPDATE downloads SET completed = ?, total = ? WHERE id = ? AND status = ?`
-	if _, err := s.db.ExecContext(ctx, query, completed, total, id, download.StatusRunning); err != nil {
+	if _, err := s.stmtUpdateProgress.ExecContext(ctx, completed, total, id, download.StatusRunning); err != nil {
 		return fmt.Errorf("update download progress %s: %w", id, err)
 	}
 	return nil
 }
 
 func (s *SQLite) Delete(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM downloads WHERE id = ?`, id)
+	result, err := s.stmtDelete.ExecContext(ctx, id)
 	if err != nil {
 		return fmt.Errorf("delete download %s: %w", id, err)
 	}
@@ -274,6 +461,7 @@ func (s *SQLite) Delete(ctx context.Context, id string) error {
 	if rows == 0 {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
+	s.destVersion.Add(1)
 	return nil
 }
 
@@ -291,33 +479,122 @@ func (s *SQLite) scanItem(row scanner) (download.Item, error) {
 		&item.SourceKind, &item.Phase, &item.Name, &magnetState, &trackers, &metadata); err != nil {
 		return download.Item{}, err
 	}
-	source, err := s.decodeMagnet(magnetState, trackers)
-	if err != nil {
-		return download.Item{}, err
+	if magnetState != "" {
+		source, err := s.decodeMagnet(magnetState, trackers)
+		if err != nil {
+			return download.Item{}, err
+		}
+		item.Magnet = source.Magnet
+		item.DirectConnectionAllowed = source.DirectConnectionAllowed
+		if item.Magnet != nil {
+			item.Directory = item.Magnet.Directory
+			item.Magnet.Metadata = metadata
+			item.DuplicateOf = item.Magnet.DuplicateOf
+		}
 	}
-	item.Magnet = source.Magnet
-	item.DirectConnectionAllowed = source.DirectConnectionAllowed
-	if item.Magnet != nil {
-		item.Directory = item.Magnet.Directory
-		item.Magnet.Metadata = metadata
-		item.DuplicateOf = item.Magnet.DuplicateOf
+	if headers != "" {
+		var err error
+		if item.Headers, err = s.decodeHeaders(headers); err != nil {
+			return download.Item{}, err
+		}
 	}
-	if item.Headers, err = s.decodeHeaders(headers); err != nil {
-		return download.Item{}, err
+	if websiteSession != "" {
+		var err error
+		if item.WebsiteSession, err = s.decodeWebsiteSession(websiteSession); err != nil {
+			return download.Item{}, err
+		}
+		item.WebsiteSessionUnavailable = item.WebsiteSession == nil
 	}
-	if item.WebsiteSession, err = s.decodeWebsiteSession(websiteSession); err != nil {
-		return download.Item{}, err
-	}
-	item.WebsiteSessionUnavailable = websiteSession != "" && item.WebsiteSession == nil
-	item.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
+	var err error
+	item.CreatedAt, err = parseTimestamp(createdAt)
 	if err != nil {
 		return download.Item{}, fmt.Errorf("parse created_at: %w", err)
 	}
-	item.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAt)
+	item.UpdatedAt, err = parseTimestamp(updatedAt)
 	if err != nil {
 		return download.Item{}, fmt.Errorf("parse updated_at: %w", err)
 	}
 	return item, nil
+}
+
+func (s *SQLite) scanPublicItem(row scanner) (download.Item, error) {
+	var item download.Item
+	var createdAt, updatedAt, magnetState string
+	if err := row.Scan(&item.ID, &item.URL, &item.Destination, &item.Status, &item.Completed,
+		&item.Total, &item.Error, &item.Priority, &item.Connections, &item.SpeedLimit, &item.Checksum,
+		&createdAt, &updatedAt, &item.Recovery, &item.Failure,
+		&item.SourceKind, &item.Phase, &item.Name, &magnetState); err != nil {
+		return download.Item{}, err
+	}
+	if magnetState != "" {
+		source, err := s.decodeMagnet(magnetState, "")
+		if err != nil {
+			return download.Item{}, err
+		}
+		item.Magnet = source.Magnet
+		item.DirectConnectionAllowed = source.DirectConnectionAllowed
+		if item.Magnet != nil {
+			item.Directory = item.Magnet.Directory
+			item.DuplicateOf = item.Magnet.DuplicateOf
+		}
+	}
+	var err error
+	item.CreatedAt, err = parseTimestamp(createdAt)
+	if err != nil {
+		return download.Item{}, fmt.Errorf("parse created_at: %w", err)
+	}
+	item.UpdatedAt, err = parseTimestamp(updatedAt)
+	if err != nil {
+		return download.Item{}, fmt.Errorf("parse updated_at: %w", err)
+	}
+	return item, nil
+}
+
+// parseTimestamp decodes UTC RFC3339Nano strings without reflection or format
+// scanning, falling back to time.Parse for non-UTC offsets.
+func parseTimestamp(s string) (time.Time, error) {
+	n := len(s)
+	if n >= 20 && s[4] == '-' && s[7] == '-' && s[10] == 'T' && s[13] == ':' && s[16] == ':' && s[n-1] == 'Z' {
+		year, ok1 := parseDigits(s[0:4])
+		month, ok2 := parseDigits(s[5:7])
+		day, ok3 := parseDigits(s[8:10])
+		hour, ok4 := parseDigits(s[11:13])
+		minute, ok5 := parseDigits(s[14:16])
+		sec, ok6 := parseDigits(s[17:19])
+		if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 &&
+			month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && sec <= 59 {
+			if n == 20 {
+				t := time.Date(year, time.Month(month), day, hour, minute, sec, 0, time.UTC)
+				if t.Day() == day && int(t.Month()) == month {
+					return t, nil
+				}
+			} else if s[19] == '.' && n >= 22 && n <= 30 {
+				frac := s[20 : n-1]
+				if val, ok := parseDigits(frac); ok {
+					for i := len(frac); i < 9; i++ {
+						val *= 10
+					}
+					t := time.Date(year, time.Month(month), day, hour, minute, sec, val, time.UTC)
+					if t.Day() == day && int(t.Month()) == month {
+						return t, nil
+					}
+				}
+			}
+		}
+	}
+	return time.Parse(time.RFC3339Nano, s)
+}
+
+func parseDigits(s string) (int, bool) {
+	var v int
+	for i := 0; i < len(s); i++ {
+		c := s[i] - '0'
+		if c > 9 {
+			return 0, false
+		}
+		v = v*10 + int(c)
+	}
+	return v, len(s) > 0
 }
 
 func (s *SQLite) seal(plain string) (string, error) {
