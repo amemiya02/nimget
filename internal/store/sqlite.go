@@ -41,8 +41,14 @@ type SQLite struct {
 	stmtListDestinations  *sql.Stmt
 }
 
+// timestampLayout uses fixed-width 9-digit UTC nanoseconds so SQLite TEXT
+// sorting (ORDER BY created_at, id) always matches chronological time.Compare.
+// time.RFC3339Nano strips trailing fractional zeros (e.g. ".12345Z" vs
+// ".123451Z"), where ASCII 'Z' > '1' would invert chronological order.
+const timestampLayout = "2006-01-02T15:04:05.000000000Z"
+
 // sqliteDSN constructs a SQLite URI with pragmas intact even if path contains
-// URI-special characters such as '#' or '?'.
+// URI-special characters such as '#', '%', or '?'.
 func sqliteDSN(path string) string {
 	const pragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
 	if path == ":memory:" || strings.HasPrefix(path, "file:") {
@@ -56,7 +62,20 @@ func sqliteDSN(path string) string {
 	if !strings.ContainsAny(slashed, "?#%") {
 		return path + "?" + pragmas
 	}
-	u := &url.URL{Scheme: "file", Path: slashed, RawQuery: pragmas}
+	u := &url.URL{Scheme: "file", RawQuery: pragmas}
+	switch {
+	case len(slashed) >= 3 && ((slashed[0] >= 'A' && slashed[0] <= 'Z') || (slashed[0] >= 'a' && slashed[0] <= 'z')) && slashed[1] == ':' && slashed[2] == '/':
+		// Windows drive-letter path (e.g. C:/dir#1/queue.db) must have an empty
+		// URI authority (file:///C:/dir%231/queue.db), not file://C:/...
+		u.Path = "/" + slashed
+	case strings.HasPrefix(slashed, "/"):
+		// POSIX absolute (/dir#1/queue.db) or Windows UNC (//server/share/dir#1/queue.db).
+		u.Path = slashed
+	default:
+		// Relative path (dir#1/queue.db) -> file:dir%231/queue.db with no authority.
+		u.OmitHost = true
+		u.Path = slashed
+	}
 	return u.String()
 }
 
@@ -254,7 +273,7 @@ func (s *SQLite) create(ctx context.Context, db executor, item download.Item) er
 	}
 	args := []any{item.ID, item.URL, item.Destination, item.Status,
 		item.Completed, item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum, headers,
-		item.CreatedAt.Format(time.RFC3339Nano), item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, websiteSession,
+		item.CreatedAt.UTC().Format(timestampLayout), item.UpdatedAt.UTC().Format(timestampLayout), item.Recovery, item.Failure, websiteSession,
 		item.SourceKind, item.Phase, item.Name, magnetState, trackers}
 	if db == s.db && s.stmtCreate != nil {
 		_, err = s.stmtCreate.ExecContext(ctx, args...)
@@ -414,7 +433,7 @@ func (s *SQLite) update(ctx context.Context, db executor, item download.Item, he
 	}
 	args := []any{item.URL, item.Destination, item.Status, item.Completed,
 		item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum,
-		item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, headers, websiteSession,
+		item.UpdatedAt.UTC().Format(timestampLayout), item.Recovery, item.Failure, headers, websiteSession,
 		item.SourceKind, item.Phase, item.Name, magnetState, metadata, item.ID}
 	var result sql.Result
 	if db == s.db && s.stmtUpdate != nil {
@@ -458,7 +477,7 @@ func (s *SQLite) UpdateMany(ctx context.Context, items []download.Item) error {
 		}
 		result, err := stmt.ExecContext(ctx, item.URL, item.Destination, item.Status, item.Completed,
 			item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum,
-			item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, nil, websiteSession,
+			item.UpdatedAt.UTC().Format(timestampLayout), item.Recovery, item.Failure, nil, websiteSession,
 			item.SourceKind, item.Phase, item.Name, magnetState, nil, item.ID)
 		if err != nil {
 			return fmt.Errorf("update download %s: %w", item.ID, err)

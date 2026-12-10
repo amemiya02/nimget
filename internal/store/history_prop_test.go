@@ -24,6 +24,79 @@ import (
 //   - 2f69828: site credentials stay attached to their saved rules under unreadable keyring
 //   - Queue cache coherence: UpdateMany / DeleteMany preserve sealed headers and bump QueueVersion
 
+func TestSQLiteDSNFormatting(t *testing.T) {
+	cases := []struct {
+		name   string
+		path   string
+		prefix string
+	}{
+		{name: "posix absolute with hash", path: "/tmp/dir#1/queue.db", prefix: "file:///tmp/dir%231/queue.db?_pragma="},
+		{name: "windows drive letter with hash", path: "C:/Users/runner/dir_x#frag/queue.db", prefix: "file:///C:/Users/runner/dir_x%23frag/queue.db?_pragma="},
+		{name: "windows UNC path with percent", path: "//server/share/p%20q/queue.db", prefix: "file:////server/share/p%2520q/queue.db?_pragma="},
+		{name: "relative path with hash", path: "rel#dir/queue.db", prefix: "file:rel%23dir/queue.db?_pragma="},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sqliteDSN(tc.path)
+			if !strings.HasPrefix(got, tc.prefix) {
+				t.Fatalf("sqliteDSN(%q) = %q, want prefix %q", tc.path, got, tc.prefix)
+			}
+		})
+	}
+}
+
+func TestPropStore_TimestampChronologicalOrder(t *testing.T) {
+	// Guards fixed-width UTC nanosecond formatting so SQLite TEXT ORDER BY
+	// created_at, id never inverts ".123450Z" vs ".123451Z".
+	root := t.TempDir()
+	s, err := Open(filepath.Join(root, "ts.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ctx := context.Background()
+	base := time.Date(2026, 12, 10, 7, 38, 32, 0, time.UTC)
+	offsets := []time.Duration{
+		0,
+		100 * time.Microsecond,
+		123450 * time.Microsecond, // variable-width RFC3339Nano would emit ".12345Z"
+		123451 * time.Microsecond, // variable-width RFC3339Nano would emit ".123451Z" (< ".12345Z" lexically!)
+		500000 * time.Microsecond,
+		500001 * time.Nanosecond,
+		999999999 * time.Nanosecond,
+	}
+	// Insert out of chronological order and with inverted IDs to ensure
+	// ordering comes strictly from created_at.
+	for i := len(offsets) - 1; i >= 0; i-- {
+		ts := base.Add(offsets[i])
+		item := download.Item{
+			ID:          fmt.Sprintf("item-%02d", len(offsets)-i),
+			URL:         fmt.Sprintf("https://example.com/%d", i),
+			Destination: filepath.Join(root, fmt.Sprintf("f-%d.bin", i)),
+			Status:      download.StatusQueued,
+			CreatedAt:   ts,
+			UpdatedAt:   ts,
+		}
+		if err := s.Create(ctx, item); err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+	}
+	listed, err := s.ListPublic(ctx)
+	if err != nil {
+		t.Fatalf("ListPublic: %v", err)
+	}
+	if len(listed) != len(offsets) {
+		t.Fatalf("ListPublic returned %d items, want %d", len(listed), len(offsets))
+	}
+	for i := 1; i < len(listed); i++ {
+		if listed[i-1].CreatedAt.After(listed[i].CreatedAt) {
+			t.Fatalf("ListPublic out of chronological order at index %d: %s > %s",
+				i, listed[i-1].CreatedAt.Format(time.RFC3339Nano), listed[i].CreatedAt.Format(time.RFC3339Nano))
+		}
+	}
+}
+
 func TestPropStore_SQLitePathWithURISpecialChars(t *testing.T) {
 	// Guards Assumption 4.2.
 	root := t.TempDir()

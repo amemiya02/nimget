@@ -69,6 +69,7 @@ func stripItemSecrets(item download.Item) download.Item {
 }
 
 func (c *queueCache) loadFromLocked(items []download.Item, ver uint64) {
+	slices.SortFunc(items, compareQueueItems)
 	c.items = items
 	clear(c.pos)
 	clear(c.byStatus)
