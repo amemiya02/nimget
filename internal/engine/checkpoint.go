@@ -7,10 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 
 	"github.com/amemiya02/nimget/internal/partialfile"
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 const checkpointVersion = 2
@@ -61,48 +61,15 @@ func writeCheckpoint(path string, state checkpoint) error {
 	if err := state.validate(); err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	data, err := json.Marshal(state)
 	if err != nil {
-		return fmt.Errorf("create checkpoint: %w", err)
-	}
-	temporary := file.Name()
-	cleanup := true
-	defer func() {
-		_ = file.Close()
-		if cleanup {
-			_ = os.Remove(temporary)
-		}
-	}()
-	if err := json.NewEncoder(file).Encode(state); err != nil {
 		return fmt.Errorf("encode checkpoint: %w", err)
 	}
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("sync checkpoint: %w", err)
+	data = append(data, '\n')
+	if err := transfer.WriteFileAtomic(path, data, "."+filepath.Base(path)+".tmp-*", true); err != nil {
+		return fmt.Errorf("write checkpoint: %w", err)
 	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close checkpoint: %w", err)
-	}
-	if err := replaceCheckpoint(temporary, path); err != nil {
-		return fmt.Errorf("replace checkpoint: %w", err)
-	}
-	cleanup = false
-	syncDir(dir)
 	return nil
-}
-
-// Root.Rename uses Windows replacement semantics that let readers finish
-// reading their open checkpoint while new opens see its replacement.
-func replaceCheckpoint(temporary, path string) error {
-	if runtime.GOOS != "windows" {
-		return os.Rename(temporary, path)
-	}
-	dir, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Rename(filepath.Base(temporary), filepath.Base(path))
 }
 
 func readCheckpoint(path string) (checkpoint, error) {
@@ -143,13 +110,4 @@ func (c checkpoint) validate() error {
 		}
 	}
 	return nil
-}
-
-// syncDir makes a rename durable. Some platforms cannot sync directories; the
-// file itself is already synced, so failure is ignored.
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 }

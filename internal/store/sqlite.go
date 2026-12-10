@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -22,9 +24,10 @@ import (
 var ErrNotFound = download.ErrNotFound
 
 type SQLite struct {
-	db          *sql.DB
-	sealer      *secrets.Sealer
-	destVersion atomic.Uint64
+	db           *sql.DB
+	sealer       *secrets.Sealer
+	destVersion  atomic.Uint64
+	queueVersion atomic.Uint64
 
 	stmtGet               *sql.Stmt
 	stmtCreate            *sql.Stmt
@@ -38,13 +41,32 @@ type SQLite struct {
 	stmtListDestinations  *sql.Stmt
 }
 
+// sqliteDSN constructs a SQLite URI with pragmas intact even if path contains
+// URI-special characters such as '#' or '?'.
+func sqliteDSN(path string) string {
+	const pragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
+	if path == ":memory:" || strings.HasPrefix(path, "file:") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		return path + sep + pragmas
+	}
+	slashed := filepath.ToSlash(path)
+	if !strings.ContainsAny(slashed, "?#%") {
+		return path + "?" + pragmas
+	}
+	u := &url.URL{Scheme: "file", Path: slashed, RawQuery: pragmas}
+	return u.String()
+}
+
 // Open opens the database, sealing request headers and site credentials with
 // sealer; a nil sealer stores them in plain text (tests only).
 func Open(path string, sealer *secrets.Sealer) (*SQLite, error) {
 	// Pragmas in the DSN apply to every connection the pool opens. WAL with
 	// synchronous=NORMAL stays durable across application crashes; only an OS
 	// crash can lose the last transactions, which a resume re-downloads.
-	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)"
+	dsn := sqliteDSN(path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite database: %w", err)
@@ -68,11 +90,8 @@ func (s *SQLite) prepareStatements() error {
 		query string
 	}{
 		{&s.stmtGet, `SELECT ` + itemColumns + `, magnet_metadata FROM downloads WHERE id = ?`},
-		{&s.stmtCreate, `INSERT INTO downloads (` + itemColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`},
-		{&s.stmtUpdate, `UPDATE downloads SET url = ?, destination = ?, status = ?, completed = ?, total = ?, error = ?,
-priority = ?, connections = ?, speed_limit = ?, checksum = ?, updated_at = ?, recovery = ?, failure = ?,
-headers = COALESCE(?, headers), website_session = COALESCE(?, website_session),
-source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALESCE(?, magnet_metadata) WHERE id = ?`},
+		{&s.stmtCreate, insertDownloadSQL},
+		{&s.stmtUpdate, updateDownloadSQL},
 		{&s.stmtUpdateProgress, `UPDATE downloads SET completed = ?, total = ? WHERE id = ? AND status = ?`},
 		{&s.stmtDelete, `DELETE FROM downloads WHERE id = ?`},
 		{&s.stmtList, `SELECT ` + itemColumns + `, NULL FROM downloads ORDER BY created_at, id`},
@@ -191,11 +210,24 @@ func (s *SQLite) DestinationVersion() uint64 {
 	return s.destVersion.Load()
 }
 
+// QueueVersion increments on every mutation to the downloads table through this
+// store, enabling coherent in-memory read caching even across direct store writes.
+func (s *SQLite) QueueVersion() uint64 {
+	return s.queueVersion.Load()
+}
+
+func (s *SQLite) noteWrite(dest bool) {
+	s.queueVersion.Add(1)
+	if dest {
+		s.destVersion.Add(1)
+	}
+}
+
 func (s *SQLite) Create(ctx context.Context, item download.Item) error {
 	if err := s.create(ctx, s.db, item); err != nil {
 		return err
 	}
-	s.destVersion.Add(1)
+	s.noteWrite(true)
 	return nil
 }
 
@@ -220,8 +252,6 @@ func (s *SQLite) create(ctx context.Context, db executor, item download.Item) er
 	if err != nil {
 		return err
 	}
-	const query = `INSERT INTO downloads (` + itemColumns + `)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	args := []any{item.ID, item.URL, item.Destination, item.Status,
 		item.Completed, item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum, headers,
 		item.CreatedAt.Format(time.RFC3339Nano), item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, websiteSession,
@@ -229,7 +259,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if db == s.db && s.stmtCreate != nil {
 		_, err = s.stmtCreate.ExecContext(ctx, args...)
 	} else {
-		_, err = db.ExecContext(ctx, query, args...)
+		_, err = db.ExecContext(ctx, insertDownloadSQL, args...)
 	}
 	if err != nil {
 		return fmt.Errorf("create download %s: %w", item.ID, err)
@@ -243,6 +273,13 @@ created_at, updated_at, recovery, failure, website_session, source_kind, phase, 
 const publicItemColumns = `id, url, destination, status, completed, total, error, priority, connections, speed_limit, checksum,
 created_at, updated_at, recovery, failure, source_kind, phase, name, magnet_state`
 
+const insertDownloadSQL = `INSERT INTO downloads (` + itemColumns + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+const updateDownloadSQL = `UPDATE downloads SET url = ?, destination = ?, status = ?, completed = ?, total = ?, error = ?,
+priority = ?, connections = ?, speed_limit = ?, checksum = ?, updated_at = ?, recovery = ?, failure = ?,
+headers = COALESCE(?, headers), website_session = COALESCE(?, website_session),
+source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALESCE(?, magnet_metadata) WHERE id = ?`
+
 func (s *SQLite) Get(ctx context.Context, id string) (download.Item, error) {
 	item, err := s.scanItem(s.stmtGet.QueryRowContext(ctx, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -255,43 +292,35 @@ func (s *SQLite) Get(ctx context.Context, id string) (download.Item, error) {
 }
 
 func (s *SQLite) List(ctx context.Context) ([]download.Item, error) {
-	rows, err := s.stmtList.QueryContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list downloads: %w", err)
-	}
-	defer rows.Close()
-	return s.scanItems(rows)
+	return s.queryItems(ctx, s.stmtList, false, "list downloads")
 }
 
 // ListPublic returns all downloads without decrypting sealed secrets (headers,
 // website sessions, and tracker hints) that never leave the service boundary.
 func (s *SQLite) ListPublic(ctx context.Context) ([]download.Item, error) {
-	rows, err := s.stmtListPublic.QueryContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list downloads: %w", err)
-	}
-	defer rows.Close()
-	return s.scanPublicItems(rows)
+	return s.queryItems(ctx, s.stmtListPublic, true, "list downloads")
 }
 
 // ListByStatus returns downloads in the given status, ordered by creation.
 func (s *SQLite) ListByStatus(ctx context.Context, status download.Status) ([]download.Item, error) {
-	rows, err := s.stmtListByStatus.QueryContext(ctx, status)
-	if err != nil {
-		return nil, fmt.Errorf("list %s downloads: %w", status, err)
-	}
-	defer rows.Close()
-	return s.scanItems(rows)
+	return s.queryItems(ctx, s.stmtListByStatus, false, fmt.Sprintf("list %s downloads", status), status)
 }
 
 // ListActiveMagnets returns unfinished magnet downloads, ordered by creation.
 func (s *SQLite) ListActiveMagnets(ctx context.Context) ([]download.Item, error) {
-	rows, err := s.stmtListActiveMagnets.QueryContext(ctx, download.SourceMagnet, download.StatusCompleted)
+	return s.queryItems(ctx, s.stmtListActiveMagnets, false, "list active magnets", download.SourceMagnet, download.StatusCompleted)
+}
+
+func (s *SQLite) queryItems(ctx context.Context, stmt *sql.Stmt, public bool, label string, args ...any) ([]download.Item, error) {
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
-		return nil, fmt.Errorf("list active magnets: %w", err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	defer rows.Close()
-	return s.scanItems(rows)
+	if public {
+		return scanRows(rows, 32, "download", s.scanPublicItem)
+	}
+	return scanRows(rows, 32, "download", s.scanItem)
 }
 
 // ListDestinations returns the ID and destination of every reserved download.
@@ -301,18 +330,11 @@ func (s *SQLite) ListDestinations(ctx context.Context) ([]download.DestinationEn
 		return nil, fmt.Errorf("list destinations: %w", err)
 	}
 	defer rows.Close()
-	out := make([]download.DestinationEntry, 0, 64)
-	for rows.Next() {
+	return scanRows(rows, 64, "destination", func(r scanner) (download.DestinationEntry, error) {
 		var entry download.DestinationEntry
-		if err := rows.Scan(&entry.ID, &entry.Destination); err != nil {
-			return nil, fmt.Errorf("scan destination: %w", err)
-		}
-		out = append(out, entry)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate destinations: %w", err)
-	}
-	return out, nil
+		err := r.Scan(&entry.ID, &entry.Destination)
+		return entry, err
+	})
 }
 
 // GetPublicMany fetches up to len(ids) items in batched queries without
@@ -340,7 +362,7 @@ func (s *SQLite) GetPublicMany(ctx context.Context, ids []string) ([]download.It
 		if err != nil {
 			return nil, fmt.Errorf("get downloads: %w", err)
 		}
-		part, err := s.scanPublicItems(rows)
+		part, err := scanRows(rows, len(chunk), "download", s.scanPublicItem)
 		rows.Close()
 		if err != nil {
 			return nil, err
@@ -350,34 +372,19 @@ func (s *SQLite) GetPublicMany(ctx context.Context, ids []string) ([]download.It
 	return items, nil
 }
 
-func (s *SQLite) scanItems(rows *sql.Rows) ([]download.Item, error) {
-	items := make([]download.Item, 0, 32)
+func scanRows[T any](rows *sql.Rows, initCap int, label string, scan func(scanner) (T, error)) ([]T, error) {
+	out := make([]T, 0, initCap)
 	for rows.Next() {
-		item, err := s.scanItem(rows)
+		v, err := scan(rows)
 		if err != nil {
-			return nil, fmt.Errorf("scan download: %w", err)
+			return nil, fmt.Errorf("scan %s: %w", label, err)
 		}
-		items = append(items, item)
+		out = append(out, v)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate downloads: %w", err)
+		return nil, fmt.Errorf("iterate %ss: %w", label, err)
 	}
-	return items, nil
-}
-
-func (s *SQLite) scanPublicItems(rows *sql.Rows) ([]download.Item, error) {
-	items := make([]download.Item, 0, 32)
-	for rows.Next() {
-		item, err := s.scanPublicItem(rows)
-		if err != nil {
-			return nil, fmt.Errorf("scan download: %w", err)
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate downloads: %w", err)
-	}
-	return items, nil
+	return out, nil
 }
 
 // Update keeps sealed headers intact even when this process cannot open them.
@@ -405,10 +412,6 @@ func (s *SQLite) update(ctx context.Context, db executor, item download.Item, he
 	if err != nil {
 		return err
 	}
-	const query = `UPDATE downloads SET url = ?, destination = ?, status = ?, completed = ?, total = ?, error = ?,
-priority = ?, connections = ?, speed_limit = ?, checksum = ?, updated_at = ?, recovery = ?, failure = ?,
-headers = COALESCE(?, headers), website_session = COALESCE(?, website_session),
-source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALESCE(?, magnet_metadata) WHERE id = ?`
 	args := []any{item.URL, item.Destination, item.Status, item.Completed,
 		item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum,
 		item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, headers, websiteSession,
@@ -417,7 +420,7 @@ source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALES
 	if db == s.db && s.stmtUpdate != nil {
 		result, err = s.stmtUpdate.ExecContext(ctx, args...)
 	} else {
-		result, err = db.ExecContext(ctx, query, args...)
+		result, err = db.ExecContext(ctx, updateDownloadSQL, args...)
 	}
 	if err != nil {
 		return fmt.Errorf("update download %s: %w", item.ID, err)
@@ -426,8 +429,76 @@ source_kind = ?, phase = ?, name = ?, magnet_state = ?, magnet_metadata = COALES
 		return err
 	}
 	if db == s.db {
-		s.destVersion.Add(1)
+		s.noteWrite(true)
 	}
+	return nil
+}
+
+// UpdateMany updates multiple download rows in a single SQLite transaction.
+func (s *SQLite) UpdateMany(ctx context.Context, items []download.Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin batch update: %w", err)
+	}
+	defer tx.Rollback()
+	stmt := tx.StmtContext(ctx, s.stmtUpdate)
+	defer stmt.Close()
+	for _, item := range items {
+		var websiteSession *string
+		if item.Status == download.StatusCompleted {
+			empty := ""
+			websiteSession = &empty
+		}
+		magnetState, err := encodeMagnetState(item)
+		if err != nil {
+			return err
+		}
+		result, err := stmt.ExecContext(ctx, item.URL, item.Destination, item.Status, item.Completed,
+			item.Total, item.Error, item.Priority, item.Connections, item.SpeedLimit, item.Checksum,
+			item.UpdatedAt.Format(time.RFC3339Nano), item.Recovery, item.Failure, nil, websiteSession,
+			item.SourceKind, item.Phase, item.Name, magnetState, nil, item.ID)
+		if err != nil {
+			return fmt.Errorf("update download %s: %w", item.ID, err)
+		}
+		if err := affected(result, item.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit batch update: %w", err)
+	}
+	s.noteWrite(true)
+	return nil
+}
+
+// DeleteMany removes multiple download rows in a single SQLite transaction.
+func (s *SQLite) DeleteMany(ctx context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin batch delete: %w", err)
+	}
+	defer tx.Rollback()
+	stmt := tx.StmtContext(ctx, s.stmtDelete)
+	defer stmt.Close()
+	for _, id := range ids {
+		result, err := stmt.ExecContext(ctx, id)
+		if err != nil {
+			return fmt.Errorf("delete download %s: %w", id, err)
+		}
+		if err := affected(result, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit batch delete: %w", err)
+	}
+	s.noteWrite(true)
 	return nil
 }
 
@@ -443,8 +514,12 @@ func affected(result sql.Result, id string) error {
 }
 
 func (s *SQLite) UpdateProgress(ctx context.Context, id string, completed, total int64) error {
-	if _, err := s.stmtUpdateProgress.ExecContext(ctx, completed, total, id, download.StatusRunning); err != nil {
+	res, err := s.stmtUpdateProgress.ExecContext(ctx, completed, total, id, download.StatusRunning)
+	if err != nil {
 		return fmt.Errorf("update download progress %s: %w", id, err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.noteWrite(false)
 	}
 	return nil
 }
@@ -454,19 +529,39 @@ func (s *SQLite) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("delete download %s: %w", id, err)
 	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("count deleted download %s: %w", id, err)
+	if err := affected(result, id); err != nil {
+		return err
 	}
-	if rows == 0 {
-		return fmt.Errorf("%w: %s", ErrNotFound, id)
-	}
-	s.destVersion.Add(1)
+	s.noteWrite(true)
 	return nil
 }
 
 type scanner interface {
 	Scan(...any) error
+}
+
+func (s *SQLite) hydrateItem(item *download.Item, createdAt, updatedAt, magnetState, trackers string, metadata []byte) error {
+	if magnetState != "" {
+		source, err := s.decodeMagnet(magnetState, trackers)
+		if err != nil {
+			return err
+		}
+		item.Magnet = source.Magnet
+		item.DirectConnectionAllowed = source.DirectConnectionAllowed
+		if item.Magnet != nil {
+			item.Directory = item.Magnet.Directory
+			item.Magnet.Metadata = metadata
+			item.DuplicateOf = item.Magnet.DuplicateOf
+		}
+	}
+	var err error
+	if item.CreatedAt, err = parseTimestamp(createdAt); err != nil {
+		return fmt.Errorf("parse created_at: %w", err)
+	}
+	if item.UpdatedAt, err = parseTimestamp(updatedAt); err != nil {
+		return fmt.Errorf("parse updated_at: %w", err)
+	}
+	return nil
 }
 
 func (s *SQLite) scanItem(row scanner) (download.Item, error) {
@@ -478,19 +573,6 @@ func (s *SQLite) scanItem(row scanner) (download.Item, error) {
 		&createdAt, &updatedAt, &item.Recovery, &item.Failure, &websiteSession,
 		&item.SourceKind, &item.Phase, &item.Name, &magnetState, &trackers, &metadata); err != nil {
 		return download.Item{}, err
-	}
-	if magnetState != "" {
-		source, err := s.decodeMagnet(magnetState, trackers)
-		if err != nil {
-			return download.Item{}, err
-		}
-		item.Magnet = source.Magnet
-		item.DirectConnectionAllowed = source.DirectConnectionAllowed
-		if item.Magnet != nil {
-			item.Directory = item.Magnet.Directory
-			item.Magnet.Metadata = metadata
-			item.DuplicateOf = item.Magnet.DuplicateOf
-		}
 	}
 	if headers != "" {
 		var err error
@@ -505,14 +587,8 @@ func (s *SQLite) scanItem(row scanner) (download.Item, error) {
 		}
 		item.WebsiteSessionUnavailable = item.WebsiteSession == nil
 	}
-	var err error
-	item.CreatedAt, err = parseTimestamp(createdAt)
-	if err != nil {
-		return download.Item{}, fmt.Errorf("parse created_at: %w", err)
-	}
-	item.UpdatedAt, err = parseTimestamp(updatedAt)
-	if err != nil {
-		return download.Item{}, fmt.Errorf("parse updated_at: %w", err)
+	if err := s.hydrateItem(&item, createdAt, updatedAt, magnetState, trackers, metadata); err != nil {
+		return download.Item{}, err
 	}
 	return item, nil
 }
@@ -526,26 +602,8 @@ func (s *SQLite) scanPublicItem(row scanner) (download.Item, error) {
 		&item.SourceKind, &item.Phase, &item.Name, &magnetState); err != nil {
 		return download.Item{}, err
 	}
-	if magnetState != "" {
-		source, err := s.decodeMagnet(magnetState, "")
-		if err != nil {
-			return download.Item{}, err
-		}
-		item.Magnet = source.Magnet
-		item.DirectConnectionAllowed = source.DirectConnectionAllowed
-		if item.Magnet != nil {
-			item.Directory = item.Magnet.Directory
-			item.DuplicateOf = item.Magnet.DuplicateOf
-		}
-	}
-	var err error
-	item.CreatedAt, err = parseTimestamp(createdAt)
-	if err != nil {
-		return download.Item{}, fmt.Errorf("parse created_at: %w", err)
-	}
-	item.UpdatedAt, err = parseTimestamp(updatedAt)
-	if err != nil {
-		return download.Item{}, fmt.Errorf("parse updated_at: %w", err)
+	if err := s.hydrateItem(&item, createdAt, updatedAt, magnetState, "", nil); err != nil {
+		return download.Item{}, err
 	}
 	return item, nil
 }
@@ -618,28 +676,39 @@ func (s *SQLite) open(value string) (string, error) {
 	return plain, err
 }
 
-// encodeHeaders stores request headers as sealed JSON.
-func (s *SQLite) encodeHeaders(h map[string]string) (string, error) {
-	if len(h) == 0 {
-		return "", nil
-	}
-	data, err := json.Marshal(h)
+func (s *SQLite) sealJSON(v any) (string, error) {
+	data, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}
 	return s.seal(string(data))
 }
 
-func (s *SQLite) decodeHeaders(value string) (map[string]string, error) {
+func openJSON[T any](s *SQLite, value string, parseErr func(error) error) (T, bool, error) {
+	var out T
 	plain, err := s.open(value)
 	if err != nil || plain == "" {
-		return nil, err
+		return out, false, err
 	}
-	var h map[string]string
-	if err := json.Unmarshal([]byte(plain), &h); err != nil {
-		return nil, fmt.Errorf("parse headers: %w", err)
+	if err := json.Unmarshal([]byte(plain), &out); err != nil {
+		return out, false, parseErr(err)
 	}
-	return h, nil
+	return out, true, nil
+}
+
+// encodeHeaders stores request headers as sealed JSON.
+func (s *SQLite) encodeHeaders(h map[string]string) (string, error) {
+	if len(h) == 0 {
+		return "", nil
+	}
+	return s.sealJSON(h)
+}
+
+func (s *SQLite) decodeHeaders(value string) (map[string]string, error) {
+	h, _, err := openJSON[map[string]string](s, value, func(err error) error {
+		return fmt.Errorf("parse headers: %w", err)
+	})
+	return h, err
 }
 
 // sealedSettings is the sealed part of the settings: site headers and

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -48,9 +47,7 @@ func TestReadSystemWindows(t *testing.T) {
 		restore("ProxyServer", serverErr == nil, func() error { return k.SetStringValue("ProxyServer", origServer) })
 		restore("ProxyOverride", overrideErr == nil, func() error { return k.SetStringValue("ProxyOverride", origOverride) })
 
-		sys.mu.Lock()
-		sys.s, sys.at = nil, time.Time{}
-		sys.mu.Unlock()
+		sys.cached.Store(nil)
 	})
 
 	for name, set := range map[string]func() error{
@@ -63,9 +60,7 @@ func TestReadSystemWindows(t *testing.T) {
 		}
 	}
 
-	sys.mu.Lock()
-	sys.s, sys.at = nil, time.Time{} // force a fresh read
-	sys.mu.Unlock()
+	sys.cached.Store(nil) // force a fresh read
 
 	f := Func(func() Config { return Config{Mode: ModeSystem} })
 	for target, want := range map[string]string{

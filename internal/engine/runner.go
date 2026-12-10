@@ -18,16 +18,11 @@ type Runner struct {
 }
 
 func NewRunner(cfg Config) (*Runner, error) {
-	if cfg.ProbeClient == nil {
-		cfg.ProbeClient = newProbeClient(cfg.Proxy)
-	}
-	if cfg.SegmentClient == nil {
-		cfg.SegmentClient = newSegmentClient(2*maxConnections, cfg.Proxy)
-	}
-	if _, err := New(cfg); err != nil {
+	e, err := New(cfg)
+	if err != nil {
 		return nil, err
 	}
-	return &Runner{base: cfg}, nil
+	return &Runner{base: e.cfg}, nil
 }
 
 func (r *Runner) Inspect(ctx context.Context, rawURL string, headers http.Header) (download.Remote, error) {
@@ -37,11 +32,7 @@ func (r *Runner) Inspect(ctx context.Context, rawURL string, headers http.Header
 	if err != nil {
 		return download.Remote{}, err
 	}
-	remote, err := e.Inspect(ctx, rawURL)
-	if err != nil {
-		return download.Remote{}, err
-	}
-	return download.Remote{Filename: remote.Filename, URL: remote.URL, ContentType: remote.ContentType, Size: remote.Size, AttachmentProof: remote.AttachmentProof}, nil
+	return e.Inspect(ctx, rawURL)
 }
 
 func (r *Runner) Download(ctx context.Context, spec download.Spec, progress func(download.Progress)) error {
@@ -63,7 +54,7 @@ func (r *Runner) Download(ctx context.Context, spec download.Spec, progress func
 	err = e.Download(ctx, spec.URL, spec.Destination, func(current Progress) {
 		// A failed or canceled probe has not inspected the saved bytes yet.
 		if progress != nil && !(spec.ValidateSource && current == (Progress{Total: -1})) {
-			progress(download.Progress{Completed: current.Completed, Total: current.Total})
+			progress(current)
 		}
 	})
 	if errors.Is(err, ErrLocked) {

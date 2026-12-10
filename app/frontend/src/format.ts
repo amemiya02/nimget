@@ -1,5 +1,5 @@
 import type { T } from "./i18n";
-import { Phase, type Item } from "./api";
+import { Phase, Recovery, Status, type Item } from "./api";
 
 const units = ["B", "KiB", "MiB", "GiB", "TiB"];
 
@@ -59,11 +59,39 @@ export function joinPath(dir: string, name: string): string {
 
 /** parseSpeed reads "500K", "2M", "1.5 MB/s", or a byte count; "" is 0. */
 export function parseSpeed(text: string): number {
-  const m = text.trim().toUpperCase().replace(/\/S$/, "").replace(/I?B$/, "").match(/^(\d+(?:\.\d+)?)\s*([KMG]?)$/);
-  if (!text.trim()) return 0;
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const m = trimmed.toUpperCase().replace(/\/S$/, "").replace(/I?B$/, "").match(/^(\d+(?:\.\d+)?)\s*([KMG]?)$/);
   if (!m) throw new Error(`Invalid speed "${text}"; use for example 500K or 2M`);
   const shift = { "": 0, K: 10, M: 20, G: 30 }[m[2] as "" | "K" | "M" | "G"];
-  return Math.round(parseFloat(m[1]) * 2 ** shift);
+  const speed = Math.round(parseFloat(m[1]) * 2 ** shift);
+  if (!Number.isSafeInteger(speed)) throw new RangeError(`Speed "${text}" is too large`);
+  return speed;
+}
+
+/** parseOptionalConnections parses "" as 0 or an integer in [1, max], returning null on invalid input. */
+export function parseOptionalConnections(text: string, max = 32): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  if (!/^\d+$/.test(trimmed)) return null;
+  const count = Number(trimmed);
+  return count >= 1 && count <= max ? count : null;
+}
+
+export function canPause(item: Item): boolean {
+  return item.status === Status.StatusQueued || item.status === Status.StatusRunning;
+}
+
+export function canResume(item: Item): boolean {
+  return item.status === Status.StatusPaused && item.recovery !== Recovery.RecoveryRestartRequired;
+}
+
+export function canRetry(item: Item): boolean {
+  return item.status === Status.StatusFailed && !item.duplicateOf && item.recovery !== Recovery.RecoveryRestartRequired;
+}
+
+export function canRemove(item: Item): boolean {
+  return item.status !== Status.StatusRunning;
 }
 
 export function speedText(bps: number): string {

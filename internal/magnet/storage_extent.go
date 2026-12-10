@@ -51,8 +51,25 @@ func (p *handlePool) access(file PayloadFile, b []byte, off int64, write bool) (
 	return n, errors.Join(ioErr, closeErr)
 }
 
+func (p *handlePool) touchLocked(h *cachedHandle) {
+	h.refs++
+	p.clock++
+	h.lastUsed = p.clock
+}
+
+func (p *handlePool) evictLocked(h *cachedHandle, toClose *[]*os.File) {
+	delete(p.entries, h.rel)
+	h.evicted = true
+	if h.dirty {
+		p.evictedDirty[h.rel] = struct{}{}
+	}
+	if h.refs == 0 {
+		*toClose = append(*toClose, h.file)
+	}
+}
+
 func (p *handlePool) acquire(rel string, write bool) (*cachedHandle, error) {
-	var toClose *os.File
+	var toClose []*os.File
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -60,22 +77,16 @@ func (p *handlePool) acquire(rel string, write bool) (*cachedHandle, error) {
 	}
 	if h := p.entries[rel]; h != nil {
 		if !write || h.writable {
-			h.refs++
-			p.clock++
-			h.lastUsed = p.clock
+			p.touchLocked(h)
 			p.mu.Unlock()
 			return h, nil
 		}
 		// Upgrade read-only handle to read-write.
-		delete(p.entries, rel)
-		h.evicted = true
-		if h.refs == 0 {
-			toClose = h.file
-		}
+		p.evictLocked(h, &toClose)
 	}
 	p.mu.Unlock()
-	if toClose != nil {
-		_ = toClose.Close()
+	for _, cf := range toClose {
+		_ = cf.Close()
 	}
 
 	f, err := p.open(rel, write)
@@ -91,21 +102,12 @@ func (p *handlePool) acquire(rel string, write bool) (*cachedHandle, error) {
 		return nil, os.ErrClosed
 	}
 	if existing := p.entries[rel]; existing != nil && (!write || existing.writable) {
-		existing.refs++
-		p.clock++
-		existing.lastUsed = p.clock
+		p.touchLocked(existing)
 		p.mu.Unlock()
 		_ = f.Close()
 		return existing, nil
 	} else if existing != nil {
-		delete(p.entries, rel)
-		existing.evicted = true
-		if existing.dirty {
-			p.evictedDirty[rel] = struct{}{}
-		}
-		if existing.refs == 0 {
-			evictClose = append(evictClose, existing.file)
-		}
+		p.evictLocked(existing, &evictClose)
 	}
 	p.clock++
 	h := &cachedHandle{rel: rel, file: f, writable: write, refs: 1, lastUsed: p.clock}
@@ -123,12 +125,7 @@ func (p *handlePool) acquire(rel string, write bool) (*cachedHandle, error) {
 		if victim == nil {
 			break
 		}
-		delete(p.entries, victim.rel)
-		victim.evicted = true
-		if victim.dirty {
-			p.evictedDirty[victim.rel] = struct{}{}
-		}
-		evictClose = append(evictClose, victim.file)
+		p.evictLocked(victim, &evictClose)
 	}
 	p.mu.Unlock()
 	for _, ef := range evictClose {
@@ -168,7 +165,7 @@ func (p *handlePool) Sync() error {
 	}
 	evicted := make([]string, 0, len(p.evictedDirty))
 	for rel := range p.evictedDirty {
-		if _, cached := p.entries[rel]; !cached {
+		if h, cached := p.entries[rel]; !cached || !h.dirty {
 			evicted = append(evicted, rel)
 		}
 	}
@@ -223,12 +220,8 @@ func (p *handlePool) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	toClose := make([]*os.File, 0, len(p.entries))
-	for rel, h := range p.entries {
-		delete(p.entries, rel)
-		h.evicted = true
-		if h.refs == 0 {
-			toClose = append(toClose, h.file)
-		}
+	for _, h := range p.entries {
+		p.evictLocked(h, &toClose)
 	}
 	p.mu.Unlock()
 

@@ -1,6 +1,6 @@
 import "./capture.js";
 import { ensurePaired, pairedCredential, readCredential } from "./pairing.js";
-import { deliverHandoff, manualHandoffPrefix, manualHandoffResult, sha256Hex, supportsHandoff, updateHandoffBadge } from "./handoff.js";
+import { deliverHandoff, manualHandoffPrefix, manualHandoffResult, recordHandoffResult, sha256Hex, supportsHandoff, updateHandoffBadge } from "./handoff.js";
 import {
   createWebsiteSessionDraft, readWebsiteSession, readWebsiteSessionDraft, readWebsiteSessionSnapshot,
   removeWebsiteSessionDraft, removeWebsiteSessionSnapshot, saveWebsiteSessionSnapshot, websiteSessionPrompt,
@@ -200,9 +200,8 @@ async function deliver(key, record, credential, session, retry = false) {
   return feedback;
 }
 
-async function showResult(result, badge = "!") {
-  await chrome.storage.local.set({ [manualHandoffResult]: result });
-  await updateHandoffBadge(result, badge);
+function showResult(result, badge = "!") {
+  return recordHandoffResult(manualHandoffResult, result, badge);
 }
 
 function showLocalFailure() {

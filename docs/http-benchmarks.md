@@ -1,6 +1,70 @@
-# HTTP download benchmarks on Windows
+# HTTP and HLS download benchmarks
 
-## Three-client benchmark
+## Five-scenario suite on macOS (v1.5.0)
+
+Measured on December 10, 2026, on macOS (Apple M4 Pro, `darwin/arm64`, Go 1.27.1) with `tools/bench -suite -gate`. Clients ran on loopback in rotating order across interleaved rounds with proxy environment variables cleared. Each sample timed process start through exit, verified the SHA-256 digest of the output, measured CPU time and peak RSS from the OS, and deleted temporary files afterward. Comparisons used NimGet v1.5.0, NimGet v1.4.11 (`4d87dd1`), curl 8.14.1, GNU Wget 1.25.0, and yt-dlp 2026.08.19 (`aria2c`, `axel`, and `wget2` run automatically when installed on the host).
+
+### Per-connection throttled CDN (32 MiB, 4.0 MiB/s per connection, 15 ms RTT, 3 rounds)
+
+| Client | Median wall | Median MiB/s | vs curl | CPU cores at 1 Gbps | Peak RSS | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| NimGet v1.5.0 (16) | 0.59 s | 53.8 | 13.48x | 0.27 | 29.5 MB | 3/3 |
+| NimGet v1.4.11 (16) | 0.60 s | 53.5 | 13.41x | 0.28 | 29.8 MB | 3/3 |
+| curl (1) | 8.01 s | 4.0 | 1.00x | 0.49 | 3.0 MB | 3/3 |
+| wget (1) | 8.01 s | 4.0 | 1.00x | 0.29 | 4.9 MB | 3/3 |
+| yt-dlp (1) | 8.56 s | 3.7 | 0.94x | 2.00 | 78.2 MB | 3/3 |
+
+### Straggler connection (32 MiB, 4.0 MiB/s normal, 0.5 MiB/s on 1 ranged stream, 15 ms RTT, 3 rounds)
+
+| Client | Median wall | Median MiB/s | vs curl | CPU cores at 1 Gbps | Peak RSS | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| NimGet v1.5.0 (16) | 3.94 s | 8.1 | 2.03x | 0.35 | 29.5 MB | 3/3 |
+| NimGet v1.4.11 (16) | 3.95 s | 8.1 | 2.03x | 0.31 | 30.7 MB | 3/3 |
+| curl (1) | 8.02 s | 4.0 | 1.00x | 0.54 | 3.0 MB | 3/3 |
+| wget (1) | 8.02 s | 4.0 | 1.00x | 0.37 | 4.9 MB | 3/3 |
+| yt-dlp (1) | 8.46 s | 3.8 | 0.95x | 1.86 | 78.4 MB | 3/3 |
+
+### Uncapped loopback transfer (512 MiB, 3 rounds)
+
+| Client | Median wall | Median MiB/s | vs curl | CPU cores at 1 Gbps | Peak RSS | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| NimGet v1.5.0 (16) | 0.26 s | 1,978.8 | 1.26x | 0.04 | 34.8 MB | 3/3 |
+| NimGet v1.4.11 (16) | 0.28 s | 1,820.0 | 1.16x | 0.05 | 34.6 MB | 3/3 |
+| curl (1) | 0.33 s | 1,570.9 | 1.00x | 0.07 | 3.0 MB | 3/3 |
+| wget (1) | 0.14 s | 3,565.2 | 2.27x | 0.03 | 4.9 MB | 3/3 |
+| yt-dlp (1) | 0.54 s | 942.8 | 0.60x | 0.12 | 79.1 MB | 3/3 |
+
+`wget` and `curl` exit without calling `fsync()`. NimGet calls `f.Sync()` on the file and syncs its parent directory before rename, while keeping CPU use at 0.04 cores at 1 Gbps (gate: under 1.0) and peak RSS at 34.8 MB (gate: under 100 MB).
+
+### Non-range single-stream fallback (128 MiB, `Accept-Ranges` disabled, 7 rounds)
+
+| Client | Median wall | Median MiB/s | vs curl | CPU cores at 1 Gbps | Peak RSS | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| NimGet v1.5.0 (16) | 0.06 s | 2,255.8 | 1.48x | 0.03 | 22.9 MB | 7/7 |
+| NimGet v1.4.11 (16) | 0.06 s | 2,315.5 | 1.52x | 0.03 | 23.1 MB | 7/7 |
+| curl (1) | 0.08 s | 1,526.9 | 1.00x | 0.07 | 3.0 MB | 7/7 |
+| wget (1) | 0.04 s | 3,308.5 | 2.17x | 0.03 | 4.9 MB | 7/7 |
+| yt-dlp (1) | 0.40 s | 316.5 | 0.21x | 0.37 | 78.3 MB | 7/7 |
+
+### Encrypted AES-128-CBC HLS stream (64 x 256 KiB MPEG-TS, 16.0 MiB, 8 workers, 3 rounds)
+
+| Client | Median wall | Median MiB/s | vs yt-dlp | CPU cores at 1 Gbps | Peak RSS | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| NimGet v1.5.0 (8) | 0.06 s | 269.9 | 10.12x | 0.29 | 38.4 MB | 3/3 |
+| NimGet v1.4.11 (8) | 0.09 s | 185.0 | 6.94x | 0.47 | 36.3 MB | 3/3 |
+| yt-dlp HLS (8) | 0.60 s | 26.7 | 1.00x | 4.61 | 76.5 MB | 3/3 |
+
+### Reproduce the five-scenario suite
+
+```sh
+go build -o /tmp/nimget ./cmd/nimget
+go build -o /tmp/nimget-bench ./tools/bench
+/tmp/nimget-bench -nimget /tmp/nimget -suite -gate -connections 16 -size 32 -raw-size 512 -rate 4 -straggler-rate 0.5 -latency 15ms -rounds 3
+```
+
+Pass `-baseline /path/to/earlier-nimget` to include an earlier build in every scenario.
+
+## Three-client benchmark on Windows
 
 On Windows 11 build 26200 with an Intel Core i9-13900H and an NTFS SSD, NimGet completed the uncapped 512 MiB loopback download faster than Windows curl 8.22.0 and aria2 1.37.0 in all five rounds. All clients wrote to the same volume on the same machine. The tools ran one at a time in rotating order. Timing covers process start through completion, followed by SHA-256 verification and immediate removal of the output and any sidecars.
 

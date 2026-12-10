@@ -5,6 +5,8 @@ import { taskName } from "./format";
 
 type Sample = { at: number; done: number; bps: number };
 
+export type QueueFilter = "all" | "active" | "paused" | "completed" | "failed";
+
 export type QueueCounts = {
   all: number;
   active: number;
@@ -22,7 +24,7 @@ export type IndexedTask = {
 
 export type QueueStructure = {
   ordered: IndexedTask[];
-  orderedItems: Item[];
+  buckets: Record<QueueFilter, Item[]>;
   byID: Map<string, Item>;
   counts: QueueCounts;
   runningIDs: string[];
@@ -41,15 +43,32 @@ export type SpeedSnapshot = {
 };
 
 const emptyCounts: QueueCounts = { all: 0, active: 0, paused: 0, completed: 0, failed: 0 };
-const emptyStructure: QueueStructure = { ordered: [], orderedItems: [], byID: new Map(), counts: emptyCounts, runningIDs: [], queuedCount: 0 };
+const emptyBuckets: Record<QueueFilter, Item[]> = { all: [], active: [], paused: [], completed: [], failed: [] };
+const emptyStructure: QueueStructure = {
+  ordered: [],
+  buckets: emptyBuckets,
+  byID: new Map(),
+  counts: emptyCounts,
+  runningIDs: [],
+  queuedCount: 0,
+};
 
 function makeIndexed(item: Item): IndexedTask {
+  const createdAtMs = Date.parse(item.createdAt);
   return {
     item,
-    createdAtMs: Date.parse(item.createdAt),
+    createdAtMs: Number.isNaN(createdAtMs) ? 0 : createdAtMs,
     nameLower: taskName(item).toLowerCase(),
     urlLower: item.url.toLowerCase(),
   };
+}
+
+// Consistent newest-first ordering across both initial sort and incremental
+// inserts, including sub-millisecond ties (fixes millisecond tie inversion).
+function compareIndexed(a: IndexedTask, b: IndexedTask): number {
+  if (a.createdAtMs !== b.createdAtMs) return b.createdAtMs - a.createdAtMs;
+  if (a.item.createdAt !== b.item.createdAt) return a.item.createdAt < b.item.createdAt ? 1 : -1;
+  return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
 }
 
 function isProgressOnly(prev: Item | undefined, next: Item): boolean {
@@ -76,125 +95,127 @@ function isProgressOnly(prev: Item | undefined, next: Item): boolean {
   );
 }
 
-function buildStructure(list: Iterable<Item>): QueueStructure {
-  const ordered: IndexedTask[] = [];
-  const byID = new Map<string, Item>();
-  const counts: QueueCounts = { all: 0, active: 0, paused: 0, completed: 0, failed: 0 };
-  const runningIDs: string[] = [];
-  let queuedCount = 0;
+type PendingOp = { kind: "upsert"; item: Item } | { kind: "delete"; id: string };
 
-  for (const item of list) {
-    ordered.push(makeIndexed(item));
-    byID.set(item.id, item);
-    counts.all++;
-    switch (item.status) {
-      case Status.StatusRunning:
-        counts.active++;
-        runningIDs.push(item.id);
-        break;
-      case Status.StatusQueued:
-        counts.active++;
-        queuedCount++;
-        break;
-      case Status.StatusPaused:
-        counts.paused++;
-        break;
-      case Status.StatusCompleted:
-        counts.completed++;
-        break;
-      case Status.StatusFailed:
-        counts.failed++;
-        break;
+// Mutable indexed state backing Variant 5B (Coalesced Microtask Batching +
+// indexByID + O(1) Status-Partitioned Filter Buckets).
+class StructureIndex {
+  ordered: IndexedTask[] = [];
+  byID = new Map<string, Item>();
+  indexByID = new Map<string, number>();
+
+  reset(list: Iterable<Item>): QueueStructure {
+    this.ordered = [];
+    this.byID = new Map();
+    this.indexByID = new Map();
+    for (const item of list) {
+      this.byID.set(item.id, item);
+      this.ordered.push(makeIndexed(item));
     }
-  }
-  ordered.sort((a, b) => b.createdAtMs - a.createdAtMs);
-  const orderedItems = ordered.map((entry) => entry.item);
-  return { ordered, orderedItems, byID, counts, runningIDs, queuedCount };
-}
-
-function applyCountDelta(counts: QueueCounts, status: Status, delta: number) {
-  counts.all += delta;
-  switch (status) {
-    case Status.StatusRunning:
-    case Status.StatusQueued:
-      counts.active += delta;
-      break;
-    case Status.StatusPaused:
-      counts.paused += delta;
-      break;
-    case Status.StatusCompleted:
-      counts.completed += delta;
-      break;
-    case Status.StatusFailed:
-      counts.failed += delta;
-      break;
-  }
-}
-
-function insertOrdered(ordered: IndexedTask[], entry: IndexedTask): IndexedTask[] {
-  let lo = 0;
-  let hi = ordered.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (ordered[mid].createdAtMs >= entry.createdAtMs) lo = mid + 1;
-    else hi = mid;
-  }
-  const next = ordered.slice();
-  next.splice(lo, 0, entry);
-  return next;
-}
-
-function upsertStructure(prev: QueueStructure, oldItem: Item | undefined, item: Item): QueueStructure {
-  const entry = makeIndexed(item);
-  const counts: QueueCounts = { ...prev.counts };
-  const byID = new Map(prev.byID);
-  byID.set(item.id, item);
-  let queuedCount = prev.queuedCount;
-  let runningIDs = prev.runningIDs;
-
-  if (oldItem) {
-    if (oldItem.status !== item.status) {
-      applyCountDelta(counts, oldItem.status, -1);
-      applyCountDelta(counts, item.status, 1);
-      if (oldItem.status === Status.StatusQueued) queuedCount--;
-      if (item.status === Status.StatusQueued) queuedCount++;
-      if (oldItem.status === Status.StatusRunning) runningIDs = runningIDs.filter((id) => id !== item.id);
-      if (item.status === Status.StatusRunning) runningIDs = [...runningIDs, item.id];
+    this.ordered.sort(compareIndexed);
+    for (let i = 0; i < this.ordered.length; i++) {
+      this.indexByID.set(this.ordered[i].item.id, i);
     }
-    const idx = prev.ordered.findIndex((e) => e.item.id === item.id);
-    let ordered: IndexedTask[];
-    if (idx >= 0 && prev.ordered[idx].createdAtMs === entry.createdAtMs) {
-      ordered = prev.ordered.slice();
-      ordered[idx] = entry;
-      const orderedItems = prev.orderedItems.slice();
-      orderedItems[idx] = item;
-      return { ordered, orderedItems, byID, counts, runningIDs, queuedCount };
-    }
-    const without = idx >= 0 ? [...prev.ordered.slice(0, idx), ...prev.ordered.slice(idx + 1)] : prev.ordered;
-    ordered = insertOrdered(without, entry);
-    return { ordered, orderedItems: ordered.map((e) => e.item), byID, counts, runningIDs, queuedCount };
+    return this.snapshot();
   }
 
-  applyCountDelta(counts, item.status, 1);
-  if (item.status === Status.StatusQueued) queuedCount++;
-  if (item.status === Status.StatusRunning) runningIDs = [...runningIDs, item.id];
-  const ordered = insertOrdered(prev.ordered, entry);
-  return { ordered, orderedItems: ordered.map((e) => e.item), byID, counts, runningIDs, queuedCount };
-}
+  applyBatch(ops: PendingOp[]): QueueStructure | null {
+    if (ops.length === 0) return null;
+    let changed = false;
+    let needsReindex = false;
+    for (const op of ops) {
+      if (op.kind === "delete") {
+        const idx = this.indexByID.get(op.id);
+        if (idx === undefined) continue;
+        this.byID.delete(op.id);
+        this.ordered.splice(idx, 1);
+        this.indexByID.delete(op.id);
+        needsReindex = true;
+        changed = true;
+        continue;
+      }
+      const item = op.item;
+      const prev = this.byID.get(item.id);
+      const entry = makeIndexed(item);
+      this.byID.set(item.id, item);
+      changed = true;
+      const idx = this.indexByID.get(item.id);
+      if (idx !== undefined && prev && prev.createdAt === item.createdAt && !needsReindex) {
+        this.ordered[idx] = entry;
+      } else {
+        if (idx !== undefined) {
+          const curIdx = needsReindex ? this.ordered.findIndex((e) => e.item.id === item.id) : idx;
+          if (curIdx >= 0) this.ordered.splice(curIdx, 1);
+        }
+        let lo = 0;
+        let hi = this.ordered.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (compareIndexed(this.ordered[mid], entry) <= 0) lo = mid + 1;
+          else hi = mid;
+        }
+        this.ordered.splice(lo, 0, entry);
+        needsReindex = true;
+      }
+    }
+    if (!changed) return null;
+    if (needsReindex) {
+      this.indexByID.clear();
+      for (let i = 0; i < this.ordered.length; i++) {
+        this.indexByID.set(this.ordered[i].item.id, i);
+      }
+    }
+    return this.snapshot();
+  }
 
-function deleteFromStructure(prev: QueueStructure, id: string, oldItem: Item | undefined): QueueStructure {
-  if (!oldItem) return prev;
-  const idx = prev.ordered.findIndex((e) => e.item.id === id);
-  if (idx < 0) return prev;
-  const counts: QueueCounts = { ...prev.counts };
-  applyCountDelta(counts, oldItem.status, -1);
-  const byID = new Map(prev.byID);
-  byID.delete(id);
-  const queuedCount = prev.queuedCount - (oldItem.status === Status.StatusQueued ? 1 : 0);
-  const runningIDs = oldItem.status === Status.StatusRunning ? prev.runningIDs.filter((r) => r !== id) : prev.runningIDs;
-  const ordered = [...prev.ordered.slice(0, idx), ...prev.ordered.slice(idx + 1)];
-  const orderedItems = [...prev.orderedItems.slice(0, idx), ...prev.orderedItems.slice(idx + 1)];
-  return { ordered, orderedItems, byID, counts, runningIDs, queuedCount };
+  private snapshot(): QueueStructure {
+    const n = this.ordered.length;
+    const all = new Array<Item>(n);
+    const active: Item[] = [];
+    const paused: Item[] = [];
+    const completed: Item[] = [];
+    const failed: Item[] = [];
+    const runningIDs: string[] = [];
+    let queuedCount = 0;
+
+    for (let i = 0; i < n; i++) {
+      const item = this.ordered[i].item;
+      all[i] = item;
+      switch (item.status) {
+        case Status.StatusRunning:
+          active.push(item);
+          runningIDs.push(item.id);
+          break;
+        case Status.StatusQueued:
+          active.push(item);
+          queuedCount++;
+          break;
+        case Status.StatusPaused:
+          paused.push(item);
+          break;
+        case Status.StatusCompleted:
+          completed.push(item);
+          break;
+        case Status.StatusFailed:
+          failed.push(item);
+          break;
+      }
+    }
+    return {
+      ordered: this.ordered.slice(),
+      buckets: { all, active, paused, completed, failed },
+      byID: this.byID,
+      counts: {
+        all: n,
+        active: active.length,
+        paused: paused.length,
+        completed: completed.length,
+        failed: failed.length,
+      },
+      runningIDs,
+      queuedCount,
+    };
+  }
 }
 
 export class QueueStore {
@@ -233,7 +254,10 @@ export class QueueStore {
       const current = this.itemListeners.get(id);
       if (!current) return;
       current.delete(listener);
-      if (current.size === 0) this.itemListeners.delete(id);
+      if (current.size === 0) {
+        this.itemListeners.delete(id);
+        this.rowSnapshots.delete(id);
+      }
     };
   };
 
@@ -248,7 +272,9 @@ export class QueueStore {
 
   setLive(item: Item, bps: number) {
     this.liveItems.set(item.id, item);
-    this.rowSnapshots.set(item.id, { item, bps });
+    if (this.itemListeners.has(item.id) || this.rowSnapshots.has(item.id)) {
+      this.rowSnapshots.set(item.id, { item, bps });
+    }
   }
 
   deleteLive(id: string) {
@@ -311,13 +337,38 @@ export function useQueue(onError: (err: unknown) => void) {
   if (!storeRef.current) storeRef.current = new QueueStore();
   const store = storeRef.current;
 
+  const indexRef = useRef<StructureIndex | null>(null);
+  if (!indexRef.current) indexRef.current = new StructureIndex();
+  const index = indexRef.current;
+
   const [structure, setStructure] = useState<QueueStructure>(emptyStructure);
+  const batchRef = useRef<{ ops: PendingOp[]; scheduled: boolean; disposed: boolean }>({
+    ops: [],
+    scheduled: false,
+    disposed: false,
+  });
   const queueSync = useRef({
     snapshotSequence: 0,
     eventSequence: 0,
     pending: new Set<symbol>(),
     changes: new Map<string, DownloadEvent>(),
   });
+
+  const enqueueOp = useCallback((op: PendingOp) => {
+    const batch = batchRef.current;
+    batch.ops.push(op);
+    if (!batch.scheduled) {
+      batch.scheduled = true;
+      queueMicrotask(() => {
+        batch.scheduled = false;
+        if (batch.disposed || batch.ops.length === 0) return;
+        const ops = batch.ops;
+        batch.ops = [];
+        const next = index.applyBatch(ops);
+        if (next) setStructure(next);
+      });
+    }
+  }, [index]);
 
   const reload = useCallback(async () => {
     const sync = queueSync.current;
@@ -334,17 +385,19 @@ export function useQueue(onError: (err: unknown) => void) {
         else next.set(id, change.item);
       }
       sync.snapshotSequence = sequence;
+      batchRef.current.ops = [];
       store.resetFromMap(next);
-      setStructure(buildStructure(next.values()));
+      setStructure(index.reset(next.values()));
     } catch (err) {
       if (sync.pending.has(request)) onError(err);
     } finally {
       sync.pending.delete(request);
       if (!sync.pending.size) sync.changes.clear();
     }
-  }, [onError, store]);
+  }, [index, onError, store]);
 
   useEffect(() => {
+    batchRef.current.disposed = false;
     const offDownload = Events.On("download", (ev) => {
       const e = ev.data;
       const sequence = e.sequence ?? 0;
@@ -354,9 +407,8 @@ export function useQueue(onError: (err: unknown) => void) {
       const item = e.item;
       if (sync.pending.size) sync.changes.set(item.id, e);
       if (e.type === EventType.EventDeleted) {
-        const oldItem = store.getItem(item.id);
         store.deleteLive(item.id);
-        setStructure((prev) => deleteFromStructure(prev, item.id, oldItem));
+        enqueueOp({ kind: "delete", id: item.id });
         store.notifyItem(item.id);
         return;
       }
@@ -368,6 +420,10 @@ export function useQueue(onError: (err: unknown) => void) {
         if (last && now > last.at && item.completed >= last.done) {
           const instant = ((item.completed - last.done) * 1000) / (now - last.at);
           bps = last.bps ? last.bps * 0.7 + instant * 0.3 : instant;
+          store.samples.set(item.id, { at: now, done: item.completed, bps });
+        } else if (last && now === last.at && item.completed >= last.done) {
+          // Preserve previous smoothed rate when two events land on the same coarsened clock tick.
+          bps = last.bps;
           store.samples.set(item.id, { at: now, done: item.completed, bps });
         } else {
           store.samples.set(item.id, { at: now, done: item.completed, bps: 0 });
@@ -385,7 +441,7 @@ export function useQueue(onError: (err: unknown) => void) {
         return;
       }
 
-      setStructure((prev) => upsertStructure(prev, oldItem, item));
+      enqueueOp({ kind: "upsert", item });
       store.notifyItem(item.id);
       if (item.status === Status.StatusRunning || oldItem?.status === Status.StatusRunning) {
         store.notifySpeed();
@@ -418,13 +474,12 @@ export function useQueue(onError: (err: unknown) => void) {
       store.notifySpeed(nextHistory, total);
     }, 1000);
     return () => {
-      queueSync.current.pending.clear();
-      queueSync.current.changes.clear();
+      batchRef.current.disposed = true;
       offDownload();
       offResync();
       window.clearInterval(timer);
     };
-  }, [reload, store]);
+  }, [enqueueOp, reload, store]);
 
   return { store, structure, reload };
 }

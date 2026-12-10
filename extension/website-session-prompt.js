@@ -1,13 +1,12 @@
+import { get, setDocumentLang, t } from "./dom.js";
 import { readWebsiteSessionDraft, requestWebsiteSessionPermission } from "./website-session.js";
 
-const get = (id) => document.getElementById(id);
-const t = (key, substitutions) => chrome.i18n.getMessage(key, substitutions);
 const useSession = get("use-website-session");
 const withoutSession = get("send-without-session");
 const choice = get("website-session-choice");
 const result = get("website-session-result");
 const handoffId = location.hash.slice(1);
-document.documentElement.lang = t("@@ui_locale").replaceAll("_", "-");
+setDocumentLang();
 get("website-session-title").textContent = t("websiteSessionTitle");
 document.title = t("websiteSessionTitle");
 

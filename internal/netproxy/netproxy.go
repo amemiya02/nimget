@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -110,24 +111,44 @@ func isLoopback(host string) bool {
 
 const cacheTTL = 30 * time.Second
 
-// sys caches the OS proxy settings; a nil s means "no system proxy, use the environment".
-var sys struct {
-	mu sync.Mutex
-	at time.Time
+type cachedSystem struct {
 	s  *settings
+	at time.Time
 }
 
-// systemSettings returns the cached OS settings, re-reading them after cacheTTL.
+// sys caches the OS proxy settings; a nil s means "no system proxy, use the environment".
+// Refreshing after cacheTTL runs stale-while-revalidate asynchronously so callers
+// holding Manager.mu never block on a subprocess (e.g. scutil --proxy on macOS).
+var sys struct {
+	initMu     sync.Mutex
+	cached     atomic.Pointer[cachedSystem]
+	refreshing atomic.Bool
+}
+
+// systemSettings returns the cached OS settings, refreshing asynchronously after cacheTTL.
 func systemSettings() *settings {
-	sys.mu.Lock()
-	defer sys.mu.Unlock()
-	if !sys.at.IsZero() && time.Since(sys.at) < cacheTTL {
-		return sys.s
+	if c := sys.cached.Load(); c != nil {
+		if time.Since(c.at) >= cacheTTL && sys.refreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer sys.refreshing.Store(false)
+				s, err := readSystem()
+				if err != nil {
+					s = nil
+				}
+				sys.cached.Store(&cachedSystem{s: s, at: time.Now()})
+			}()
+		}
+		return c.s
+	}
+	sys.initMu.Lock()
+	defer sys.initMu.Unlock()
+	if c := sys.cached.Load(); c != nil {
+		return c.s
 	}
 	s, err := readSystem()
 	if err != nil {
 		s = nil // unreadable: fall back to the environment
 	}
-	sys.s, sys.at = s, time.Now()
+	sys.cached.Store(&cachedSystem{s: s, at: time.Now()})
 	return s
 }

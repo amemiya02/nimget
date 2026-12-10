@@ -8,13 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/magnet"
 	"github.com/amemiya02/nimget/internal/partialfile"
 	"github.com/amemiya02/nimget/internal/quarantine"
+	"golang.org/x/text/unicode/norm"
 )
 
 func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manifest magnet.Manifest, entries []download.MagnetEntry) (magnet.StagedPayload, *download.MagnetObject, bool, error) {
@@ -29,7 +32,7 @@ func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manif
 		tree, err := openMagnetTree(root, stage.Name, stage)
 		if err == nil {
 			if err := tree.checkLayout(); err != nil || !sameMagnetEntries(entries, stage.Entries) {
-				tree.root.Close()
+				_ = tree.Close()
 				return nil, nil, false, errors.Join(errors.New("the staged magnet directory changed"), err)
 			}
 			return directoryStorage(manifest, tree, stage.Entries, false), stage, false, nil
@@ -49,17 +52,17 @@ func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manif
 	stage = &download.MagnetObject{RootID: rootID, Name: name, ID: actual.ID, Directory: true, Entries: entries}
 	tree := newMagnetTree(child, entries)
 	if err := errors.Join(tree.create(entries), partialfile.SyncRoot(root)); err != nil {
-		child.Close()
+		_ = tree.Close()
 		_ = removeMagnetObject(context.Background(), root, stage)
 		return nil, nil, false, err
 	}
 	return directoryStorage(manifest, tree, entries, true), stage, true, nil
 }
 
-func directoryStorage(manifest magnet.Manifest, tree magnetTree, entries []download.MagnetEntry, fresh bool) magnet.StagedPayload {
+func directoryStorage(manifest magnet.Manifest, tree *magnetTree, entries []download.MagnetEntry, fresh bool) magnet.StagedPayload {
 	return magnet.NewDirectoryStorage(manifest, tree.openFile, func() error {
-		return tree.sync(entries, false)
-	}, tree.root.Close, !fresh)
+		return tree.sync(entries)
+	}, tree.Close, !fresh)
 }
 
 func sameMagnetEntries(a, b []download.MagnetEntry) bool {
@@ -74,19 +77,19 @@ func sameMagnetEntries(a, b []download.MagnetEntry) bool {
 	return true
 }
 
-func openMagnetTree(root *os.Root, name string, expected *download.MagnetObject) (magnetTree, error) {
+func openMagnetTree(root *os.Root, name string, expected *download.MagnetObject) (*magnetTree, error) {
 	child, actual, err := partialfile.OpenRootedDirectory(root, name)
 	if err != nil {
-		return magnetTree{}, err
+		return nil, err
 	}
 	if actual != stagedObject(expected) {
 		child.Close()
-		return magnetTree{}, errors.New("the download directory was replaced")
+		return nil, errors.New("the download directory was replaced")
 	}
 	return newMagnetTree(child, expected.Entries), nil
 }
 
-func (t magnetTree) checkLayout() error {
+func (t *magnetTree) checkLayout() error {
 	if len(t.entries) == 0 {
 		return errors.New("download directory ownership is unavailable")
 	}
@@ -107,6 +110,15 @@ func (t magnetTree) checkLayout() error {
 		for _, file := range files {
 			rel := prefix + file.Name()
 			entry := t.entries[rel]
+			if entry.ID == "" {
+				// HFS+/SMB may return NFD names for NFC torrent entries.
+				if nfc := norm.NFC.String(rel); nfc != rel {
+					entry = t.entries[nfc]
+					if entry.ID != "" {
+						rel = nfc
+					}
+				}
+			}
 			if entry.ID == "" {
 				return errors.New("the download directory layout changed")
 			}
@@ -158,7 +170,7 @@ func sealMagnetDirectory(ctx context.Context, root *os.Root, stage *download.Mag
 	if err != nil {
 		return err
 	}
-	defer tree.root.Close()
+	defer tree.Close()
 	if err := tree.checkLayout(); err != nil {
 		return err
 	}
@@ -189,7 +201,7 @@ func sealMagnetDirectory(ctx context.Context, root *os.Root, stage *download.Mag
 		stage.Entries[i].Digest = verified[stage.Entries[i].Path]
 	}
 	stage.Size, stage.Digest = manifest.Total, magnetManifestDigest(stage.Entries)
-	return errors.Join(tree.sync(stage.Entries, false), partialfile.SyncRoot(root))
+	return errors.Join(tree.sync(stage.Entries), partialfile.SyncRoot(root))
 }
 
 func verifyMagnetDirectory(ctx context.Context, root *os.Root, name string, expected *download.MagnetObject) error {
@@ -200,37 +212,67 @@ func verifyMagnetDirectory(ctx context.Context, root *os.Root, name string, expe
 	if err != nil {
 		return err
 	}
-	defer tree.root.Close()
+	defer tree.Close()
 	if err := tree.checkLayout(); err != nil {
 		return err
 	}
+	files := make([]download.MagnetEntry, 0, len(expected.Entries))
 	for _, entry := range expected.Entries {
-		if entry.Directory {
-			continue
-		}
-		if err := tree.visit(entry.Path, func(parent *os.Root, leaf string) error {
-			return tree.verifyLeaf(ctx, parent, leaf, entry)
-		}); err != nil {
-			return err
+		if !entry.Directory {
+			files = append(files, entry)
 		}
 	}
-	return nil
+	if len(files) <= 1 {
+		for _, entry := range files {
+			if err := tree.visit(entry.Path, func(parent *os.Root, leaf string) error {
+				return tree.verifyLeaf(ctx, parent, leaf, entry)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Parallel multi-core file digest verification using cached directory roots (Winner 4B).
+	vctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	ch := make(chan download.MagnetEntry)
+	var wg sync.WaitGroup
+	workers := min(max(1, runtime.GOMAXPROCS(0)), len(files))
+	for range workers {
+		wg.Go(func() {
+			for entry := range ch {
+				if vctx.Err() != nil {
+					return
+				}
+				if err := tree.visit(entry.Path, func(parent *os.Root, leaf string) error {
+					return tree.verifyLeaf(vctx, parent, leaf, entry)
+				}); err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+feed:
+	for _, entry := range files {
+		select {
+		case ch <- entry:
+		case <-vctx.Done():
+			break feed
+		}
+	}
+	close(ch)
+	wg.Wait()
+	return context.Cause(vctx)
 }
 
-func (t magnetTree) verifyLeaf(ctx context.Context, parent *os.Root, leaf string, entry download.MagnetEntry) error {
+func (t *magnetTree) verifyLeaf(ctx context.Context, parent *os.Root, leaf string, entry download.MagnetEntry) error {
 	file, err := t.openLeaf(parent, leaf, entry, false)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	digest, err := magnet.FileDigest(ctx, file, entry.Size)
-	if err != nil {
-		return err
-	}
-	if digest != entry.Digest {
-		return errors.New("the download file contents changed")
-	}
-	return nil
+	return verifyFileDigest(ctx, file, entry.Size, entry.Digest)
 }
 
 func removeMagnetDirectoryEntries(ctx context.Context, slot *os.Root, name string, object *download.MagnetObject) error {
@@ -248,6 +290,9 @@ func removeMagnetDirectoryEntries(ctx context.Context, slot *os.Root, name strin
 		if entry.ID == "" {
 			continue
 		}
+		if entry.Directory {
+			tree.evictDir(entry.Path)
+		}
 		err := tree.visit(entry.Path, func(parent *os.Root, leaf string) error {
 			held := "entry-" + strconv.Itoa(i)
 			expected := partialfile.Object{ID: entry.ID, Directory: entry.Directory}
@@ -262,5 +307,5 @@ func removeMagnetDirectoryEntries(ctx context.Context, slot *os.Root, name strin
 			cleanupErr = err
 		}
 	}
-	return errors.Join(cleanupErr, tree.root.Close())
+	return errors.Join(cleanupErr, tree.Close())
 }

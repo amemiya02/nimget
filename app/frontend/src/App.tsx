@@ -46,16 +46,17 @@ import TaskDetailsDialog from "./TaskDetailsDialog";
 import UpdateControls, { type UpdateCheck } from "./UpdateControls";
 import { CountdownDialog, DeleteDialog, ReauthDialog } from "./dialogs";
 import Sparkline from "./Sparkline";
-import { baseName, bytes, eta, fileKind, looksLikeCurl, looksLikeURL, speed, taskName, taskStatus, type FileKind } from "./format";
+import { baseName, bytes, canPause, canResume, canRetry, eta, fileKind, looksLikeCurl, looksLikeMagnet, looksLikeURL, speed, taskName, taskStatus, type FileKind } from "./format";
 import { I18n, resolveLang, translator, useI18n, type T } from "./i18n";
-import { QueueStore, useQueue, useQueueItem, useQueueRow, useQueueSpeed } from "./useQueue";
+import { QueueStore, useQueue, useQueueRow, useQueueSpeed } from "./useQueue";
 import { useDownloadFiles } from "./useDownloadFiles";
 import { taskFailure } from "./taskFailure";
-import { Menu, Modal, type MenuEntry } from "./ui";
+import { readStorage, writeStorage } from "./theme";
+import { ConfirmModal, Menu, Modal, type MenuEntry } from "./ui";
 
 type Filter = "all" | "active" | "paused" | "completed" | "failed";
 type Toast = { kind: "ok" | "error"; text: string };
-type Action = Exclude<MenuEntry, "separator">;
+type Action = MenuEntry;
 
 const kindIcon: Record<FileKind, LucideIcon> = {
   video: FilePlay,
@@ -144,13 +145,7 @@ function Shell() {
   const [dragging, setDragging] = useState(false);
   const [context, setContext] = useState<{ x: number; y: number; id: string; trigger: HTMLElement } | null>(null);
   const contextMenuId = useId();
-  const [dismissed, setDismissed] = useState(() => {
-    try {
-      return localStorage.getItem("dismissedUpdate") ?? "";
-    } catch {
-      return "";
-    }
-  });
+  const [dismissed, setDismissed] = useState(() => readStorage("dismissedUpdate"));
   const listElement = useRef<HTMLDivElement>(null);
   const rowToFocus = useRef<string | null>(null);
   const newDownload = useRef<HTMLButtonElement>(null);
@@ -275,10 +270,10 @@ function Shell() {
   const counts = structure.counts;
   const q = query.trim().toLowerCase();
   const rows = useMemo(() => {
-    if (filter === "all" && !q) return structure.orderedItems;
+    if (!q) return structure.buckets[filter];
     const out: Item[] = [];
     for (const entry of structure.ordered) {
-      if (matches(entry.item, filter) && (!q || entry.nameLower.includes(q) || entry.urlLower.includes(q))) {
+      if (matches(entry.item, filter) && (entry.nameLower.includes(q) || entry.urlLower.includes(q))) {
         out.push(entry.item);
       }
     }
@@ -309,11 +304,14 @@ function Shell() {
     }
   }, [selectedTasks, selectedTaskIDs.size]);
 
-  const changeQuery = (value: string) => {
-    setQuery(value);
+  const resetView = () => {
     setPageIndex(0);
     setSelected(null);
     setSelectedTaskIDs(new Set());
+  };
+  const changeQuery = (value: string) => {
+    setQuery(value);
+    resetView();
   };
   const current = selected && selectedTasks.length === 0 ? pageRows.find((item) => item.id === selected) : undefined;
   const details = detailsId ? structure.byID.get(detailsId) : undefined;
@@ -364,9 +362,9 @@ function Shell() {
   const actions = useCallback((item: Item): Action[] => {
     const list: Action[] = [];
     const missing = missingFile(item);
-    if (item.status === Status.StatusRunning || item.status === Status.StatusQueued) list.push({ icon: Pause, label: t("row.pause"), onSelect: run(() => Desktop.Pause(item.id)) });
-    if (item.status === Status.StatusPaused) list.push({ icon: Play, label: t("row.resume"), onSelect: run(() => Desktop.Resume(item.id)) });
-    if (item.status === Status.StatusFailed && !item.duplicateOf && item.recovery !== Recovery.RecoveryRestartRequired)
+    if (canPause(item)) list.push({ icon: Pause, label: t("row.pause"), onSelect: run(() => Desktop.Pause(item.id)) });
+    if (canResume(item)) list.push({ icon: Play, label: t("row.resume"), onSelect: run(() => Desktop.Resume(item.id)) });
+    if (canRetry(item))
       list.push({ icon: RotateCw, label: t("row.retry"), onSelect: run(() => Desktop.Retry(item.id)) });
     if (item.sourceKind !== SourceKind.SourceMagnet && (item.status === Status.StatusFailed || item.status === Status.StatusPaused))
       list.push({
@@ -390,8 +388,11 @@ function Shell() {
   onKeyRef.current = (e: KeyboardEvent) => {
     if (modalOpen || contextItem || e.defaultPrevented || e.isComposing) return;
     const target = e.target instanceof HTMLElement ? e.target : null;
-    if (target?.isContentEditable || target?.closest("input, textarea, select")) {
-      if (e.key === "Escape" && target === search.current) target.blur();
+    const isTextInput = target?.isContentEditable
+      || (target instanceof HTMLInputElement && target.type !== "checkbox" && target.type !== "radio" && target.type !== "button")
+      || !!target?.closest("textarea, select");
+    if (isTextInput) {
+      if (e.key === "Escape" && target && target === search.current) target.blur();
       return;
     }
     const mod = isMac ? e.metaKey : e.ctrlKey;
@@ -404,7 +405,7 @@ function Shell() {
     } else if (mod && e.key.toLowerCase() === "f") {
       e.preventDefault();
       search.current?.focus();
-    } else if (target?.closest("button, a, summary")) {
+    } else if (target?.closest("button, a, summary, input")) {
       // Keep the native keyboard behavior of focused controls.
       return;
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -441,7 +442,7 @@ function Shell() {
   const dropText = (e: React.DragEvent) => {
     const text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
     const first = text.split(/\r?\n/).find((l) => l && !l.startsWith("#")) ?? "";
-    return looksLikeCurl(text) ? text : looksLikeURL(first) ? first : "";
+    return looksLikeCurl(text) ? text : (looksLikeURL(first) || looksLikeMagnet(first)) ? first : "";
   };
 
   const closeContext = useCallback(() => setContext(null), []);
@@ -488,9 +489,7 @@ function Shell() {
             <button key={f.id} className={`nav-item ${filter === f.id ? "on" : ""} ${f.id}`} aria-current={filter === f.id || undefined} onClick={() => {
               if (filter === f.id) return;
               setFilter(f.id);
-              setPageIndex(0);
-              setSelected(null);
-              setSelectedTaskIDs(new Set());
+              resetView();
             }}>
               <f.icon size={16} />
               <span className="grow">{t(f.label)}</span>
@@ -532,10 +531,12 @@ function Shell() {
           <div className="search no-drag">
             <Search size={14} />
             <input ref={search} value={query} onChange={(e) => changeQuery(e.target.value)} placeholder={t("header.search")} aria-label={t("header.search")} spellCheck={false} />
-            {query && (
+            {query ? (
               <button className="icon ghost tiny" onClick={() => changeQuery("")} aria-label={t("common.close")}>
                 <X size={12} />
               </button>
+            ) : (
+              <kbd className="search-kbd" aria-hidden="true">{isMac ? "⌘F" : "Ctrl F"}</kbd>
             )}
           </div>
           <div className="tools no-drag">
@@ -593,11 +594,7 @@ function Shell() {
               onClick={() => {
                 const key = updateDismissalKey ?? updateRelease.version;
                 setDismissed(key);
-                try {
-                  localStorage.setItem("dismissedUpdate", key);
-                } catch {
-                  // per-viewer convenience only
-                }
+                writeStorage("dismissedUpdate", key);
               }}
             >
               <X size={14} />
@@ -614,6 +611,7 @@ function Shell() {
           confirming={bulkConfirming}
           onConfirm={setBulkConfirming}
           onRemovalResult={setRemovalReport}
+          focusFallback={focusSearch}
           refresh={reload}
         />
 
@@ -754,46 +752,33 @@ function Shell() {
             setAddFormKey((key) => key + 1);
           }}
           onError={fail}
+          focusFallback={focusSearch}
         />
       )}
       {legacyImportID && (
-        <Modal
+        <ConfirmModal
           icon={FolderInput}
-          tone="warn"
-          size="small"
           title={t("import.legacyTitle")}
-          onClose={() => finishLegacyImport(false)}
+          body={t("import.legacyWarning")}
+          confirmLabel={t("import.confirmLegacy")}
+          onCancel={() => finishLegacyImport(false)}
+          onConfirm={() => finishLegacyImport(true)}
           focusFallback={focusSearch}
-          footer={
-            <>
-              <button type="button" data-initial-focus onClick={() => finishLegacyImport(false)}>{t("common.cancel")}</button>
-              <button type="button" className="primary" onClick={() => finishLegacyImport(true)}>{t("import.confirmLegacy")}</button>
-            </>
-          }
-        >
-          <p>{t("import.legacyWarning")}</p>
-        </Modal>
+        />
       )}
       {backupOpen && (
-        <Modal
+        <ConfirmModal
           icon={KeyRound}
-          tone="warn"
-          size="small"
           title={t("backup.title")}
-          onClose={() => setBackupOpen(false)}
+          body={t("backup.warning")}
+          confirmLabel={t("backup.save")}
+          onCancel={() => setBackupOpen(false)}
+          onConfirm={() => {
+            setBackupOpen(false);
+            void exportQueue(Desktop.BackupQueue);
+          }}
           focusFallback={focusSearch}
-          footer={
-            <>
-              <button type="button" data-initial-focus onClick={() => setBackupOpen(false)}>{t("common.cancel")}</button>
-              <button type="button" className="primary" onClick={() => {
-                setBackupOpen(false);
-                void exportQueue(Desktop.BackupQueue);
-              }}>{t("backup.save")}</button>
-            </>
-          }
-        >
-          <p>{t("backup.warning")}</p>
-        </Modal>
+        />
       )}
       {updatesOpen && state && (
         <Modal icon={RotateCw} size="small" title={t("update.title")} onClose={() => setUpdatesOpen(false)} focusFallback={focusSearch}>
@@ -819,14 +804,15 @@ function Shell() {
             Desktop.State().then(setState);
             Desktop.CanConvert().then(setCanConvert);
           }}
+          focusFallback={focusSearch}
         />
       )}
       {deleting && <DeleteDialog item={structure.byID.get(deleting.id) ?? deleting} onClose={() => setDeleting(null)} onError={fail} focusFallback={focusSearch} />}
       {details && (
-        <LiveTaskDetailsDialog
+        <TaskDetailsDialog
           key={details.id}
           queue={queue}
-          fallback={details}
+          item={details}
           fileNotice={fileNotice(details)}
           focusFallback={focusSearch}
           onClose={() => setDetailsId(null)}
@@ -852,33 +838,6 @@ function useFocusFallbackOnRemove<T extends HTMLElement>(fallback: () => void) {
 
 function taskRowId(id: string) {
   return "task-row-" + id;
-}
-
-function LiveTaskDetailsDialog({
-  queue,
-  fallback,
-  fileNotice,
-  focusFallback,
-  onClose,
-  onRecover,
-}: {
-  queue: QueueStore;
-  fallback: Item;
-  fileNotice?: string;
-  focusFallback: () => void;
-  onClose: () => void;
-  onRecover: () => void;
-}) {
-  const live = useQueueItem(queue, fallback.id) ?? fallback;
-  return (
-    <TaskDetailsDialog
-      item={live}
-      fileNotice={fileNotice}
-      focusFallback={focusFallback}
-      onClose={onClose}
-      onRecover={onRecover}
-    />
-  );
 }
 
 const Row = memo(function Row({

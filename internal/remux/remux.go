@@ -7,11 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 // ErrNoFFmpeg reports that no ffmpeg executable was found.
@@ -44,23 +45,26 @@ func ToMP4(ctx context.Context, ffmpeg, input string) (string, error) {
 	if _, err := os.Lstat(out); err == nil {
 		return "", fmt.Errorf("%s already exists", out)
 	}
-	// Written under a temporary name so a failed run leaves no broken MP4.
-	tmp := out + ".tmp.mp4"
+	// Written under a unique sibling temp file so concurrent runs and
+	// pre-existing symlinks or files cannot be overwritten.
+	tmpFile, err := os.CreateTemp(filepath.Dir(out), ".nimget-remux-*.mp4")
+	if err != nil {
+		return "", fmt.Errorf("create remux temp file: %w", err)
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
 	cmd := exec.CommandContext(ctx, ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
 		"-i", input, "-c", "copy", "-movflags", "+faststart", tmp)
 	if msg, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(string(msg)))
 	}
-	// Linking fails if out appeared meanwhile; file systems without links
-	// fall back to a rename.
-	if err := os.Link(tmp, out); err == nil {
+	errExists := fmt.Errorf("%s already exists", out)
+	if err := transfer.Place(tmp, out, false, errExists); err != nil {
 		_ = os.Remove(tmp)
-	} else if errors.Is(err, fs.ErrExist) {
-		_ = os.Remove(tmp)
-		return "", fmt.Errorf("%s already exists", out)
-	} else if err := os.Rename(tmp, out); err != nil {
-		_ = os.Remove(tmp)
+		if errors.Is(err, errExists) {
+			return "", err
+		}
 		return "", fmt.Errorf("place %s: %w", out, err)
 	}
 	return out, nil

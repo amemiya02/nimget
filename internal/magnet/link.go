@@ -25,8 +25,8 @@ var (
 )
 
 func IsLink(raw string) bool {
-	scheme, _, _ := strings.Cut(raw, ":")
-	return strings.EqualFold(scheme, "magnet")
+	scheme, _, found := strings.Cut(raw, ":")
+	return found && strings.EqualFold(scheme, "magnet")
 }
 
 // Parse validates the exact topics and tracker hints without making any

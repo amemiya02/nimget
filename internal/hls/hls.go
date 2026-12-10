@@ -27,26 +27,45 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/amemiya02/nimget/internal/filelock"
 	"github.com/amemiya02/nimget/internal/httporigin"
 	"github.com/amemiya02/nimget/internal/partialfile"
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
-const hlsBufferSize = 256 << 10
+const (
+	hlsBufferSize       = transfer.BufferSize
+	maxInMemorySegment  = 4 << 20
+	maxReorderWindowMem = 32 << 20
+)
 
 var (
-	hlsBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, hlsBufferSize)
-			return &buf
-		},
-	}
 	hlsWriterPool = sync.Pool{
 		New: func() any {
 			return bufio.NewWriterSize(io.Discard, hlsBufferSize)
 		},
 	}
+	hlsSegBufPool = sync.Pool{
+		New: func() any {
+			b := bytes.NewBuffer(make([]byte, 0, hlsBufferSize))
+			return b
+		},
+	}
+	defaultTransportOnce sync.Once
+	defaultTransport     *http.Transport
 )
+
+func sharedDefaultTransport() *http.Transport {
+	defaultTransportOnce.Do(func() {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.DisableCompression = true
+		t.MaxIdleConnsPerHost = 32
+		t.MaxIdleConns = 64
+		t.ReadBufferSize = hlsBufferSize
+		t.WriteBufferSize = 32 << 10
+		defaultTransport = t
+	})
+	return defaultTransport
+}
 
 var (
 	ErrLive              = errors.New("live HLS playlists are not supported (no EXT-X-ENDLIST)")
@@ -64,7 +83,7 @@ type Limiter interface {
 
 // Options configures Download. Zero values select the defaults.
 type Options struct {
-	Client                  *http.Client // default: DefaultTransport clone without compression
+	Client                  *http.Client // default: shared pooled transport without compression
 	Headers                 http.Header  // credentials are sent only to the playlist origin
 	UserAgent               string       // default "nimget/1.0"
 	Concurrency             int          // parallel segment fetches, default 4
@@ -90,12 +109,7 @@ func (o *Options) normalize() {
 		o.Concurrency = 4
 	}
 	if o.Client == nil {
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.DisableCompression = true
-		t.MaxIdleConnsPerHost = max(o.Concurrency, 16)
-		t.ReadBufferSize = hlsBufferSize
-		t.WriteBufferSize = 32 << 10
-		o.Client = &http.Client{Transport: t}
+		o.Client = &http.Client{Transport: sharedDefaultTransport()}
 	}
 	o.Client = httporigin.Client(o.Client)
 	if o.UserAgent == "" {
@@ -118,16 +132,29 @@ func (o *Options) normalize() {
 type downloader struct {
 	opts Options
 	// origin is the original playlist URL's security origin.
-	origin *url.URL
-	prog   *tracker
-	mu     sync.Mutex
-	keys   map[string]*keyEntry
+	origin      *url.URL
+	baseHeaders http.Header
+	prog        *tracker
+	mu          sync.Mutex
+	keys        map[string]*keyEntry
+}
+
+func (d *downloader) initHeaders() {
+	base := d.opts.Headers.Clone()
+	if base == nil {
+		base = make(http.Header)
+	}
+	if base.Get("User-Agent") == "" {
+		base.Set("User-Agent", d.opts.UserAgent)
+	}
+	base.Set("Accept-Encoding", "identity")
+	d.baseHeaders = base
 }
 
 type keyEntry struct {
-	once sync.Once
-	key  []byte
-	err  error
+	once  sync.Once
+	block cipher.Block
+	err   error
 }
 
 // Download fetches the playlist at rawURL and writes the stream to dest. It
@@ -156,6 +183,7 @@ func Download(ctx context.Context, rawURL, dest string, opts Options, progress f
 	if u, err := url.Parse(rawURL); err == nil {
 		d.origin = u
 	}
+	d.initHeaders()
 	items, err := d.resolve(ctx, rawURL)
 	if err != nil {
 		return err
@@ -169,9 +197,11 @@ func Download(ctx context.Context, rawURL, dest string, opts Options, progress f
 		return err
 	}
 	d.prog.segments = len(items)
+	preExisting := make([]bool, len(items))
 	var pending []int
 	for i := range items {
 		if fi, err := os.Stat(segPath(work, i)); err == nil {
+			preExisting[i] = true
 			d.prog.live.Add(fi.Size())
 			d.prog.done++
 			d.prog.doneBytes += fi.Size()
@@ -180,11 +210,19 @@ func Download(ctx context.Context, rawURL, dest string, opts Options, progress f
 		}
 	}
 	d.prog.report(true)
-	if err := d.fetchAll(ctx, work, items, pending); err != nil {
-		d.prog.report(true)
+
+	// Open the single output assembly file up front so in-order completed
+	// segments stream directly to disk once without per-segment temp files.
+	streamer, err := newOrderedStreamer(work, len(items), preExisting)
+	if err != nil {
 		return err
 	}
-	return commit(work, dest, owner, len(items))
+	if err := d.fetchAll(ctx, work, items, pending, streamer); err != nil {
+		d.prog.report(true)
+		_ = streamer.spillForResume()
+		return err
+	}
+	return streamer.commit(work, dest, owner)
 }
 
 // Discard removes the owned segment directory kept for dest.
@@ -214,11 +252,7 @@ func Detect(contentType, rawURL string, head []byte) bool {
 }
 
 func lock(dest string) (func() error, error) {
-	release, err := filelock.Acquire(dest + ".lock")
-	if errors.Is(err, filelock.ErrLocked) {
-		return nil, ErrLocked
-	}
-	return release, err
+	return transfer.AcquireLock(dest, ErrLocked)
 }
 
 // resolve fetches the playlist, following a master playlist to its best variant.
@@ -237,9 +271,279 @@ func (d *downloader) resolve(ctx context.Context, rawURL string) ([]item, error)
 	return nil, fmt.Errorf("%w: nested master playlists", ErrUnsupported)
 }
 
+type readySegment struct {
+	buf      *bytes.Buffer
+	plainLen int
+	segFile  string // set when spilled to disk (e.g., > maxInMemorySegment or window cap)
+}
+
+func (r *readySegment) release() {
+	if r.buf != nil {
+		if r.buf.Cap() <= maxInMemorySegment {
+			r.buf.Reset()
+			hlsSegBufPool.Put(r.buf)
+		}
+		r.buf = nil
+	}
+}
+
+// orderedStreamer writes completed segments directly into the final assembly
+// file in order (Winner 3D), eliminating double disk I/O on the happy path while
+// preserving full .seg resumability on cancellation or error.
+type orderedStreamer struct {
+	work         string
+	total        int
+	preExisting  []bool
+	out          *os.File
+	bw           *bufio.Writer
+	partPath     string
+	mu           sync.Mutex
+	nextWrite    int
+	writtenSizes []int64
+	ready        map[int]*readySegment
+	readyBytes   int64
+	writeErr     error
+	closed       bool
+}
+
+func newOrderedStreamer(work string, total int, preExisting []bool) (*orderedStreamer, error) {
+	f, err := os.CreateTemp(work, ".assembly-*")
+	if err != nil {
+		return nil, fmt.Errorf("open partial file: %w", err)
+	}
+	bw := hlsWriterPool.Get().(*bufio.Writer)
+	bw.Reset(f)
+	s := &orderedStreamer{
+		work:         work,
+		total:        total,
+		preExisting:  preExisting,
+		out:          f,
+		bw:           bw,
+		partPath:     f.Name(),
+		writtenSizes: make([]int64, total),
+		ready:        make(map[int]*readySegment, 16),
+	}
+	// Copy any contiguous pre-existing resumed prefix right away.
+	if err := s.advanceLocked(); err != nil {
+		s.cleanup()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *orderedStreamer) cleanup() {
+	if s.bw != nil {
+		s.bw.Reset(io.Discard)
+		hlsWriterPool.Put(s.bw)
+		s.bw = nil
+	}
+	if s.out != nil && !s.closed {
+		_ = s.out.Close()
+		s.closed = true
+	}
+	if s.partPath != "" {
+		_ = os.Remove(s.partPath)
+	}
+	for _, r := range s.ready {
+		r.release()
+	}
+	clear(s.ready)
+}
+
+func (s *orderedStreamer) submit(idx int, seg *readySegment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writeErr != nil {
+		seg.release()
+		return s.writeErr
+	}
+	// If out-of-order RAM window exceeds cap and this segment isn't next, spill it to .seg.
+	if idx != s.nextWrite && seg.buf != nil && s.readyBytes+int64(seg.plainLen) > maxReorderWindowMem {
+		path := segPath(s.work, idx)
+		if err := writeSegmentFile(s.work, path, seg.buf.Bytes()[:seg.plainLen]); err != nil {
+			seg.release()
+			s.writeErr = err
+			return err
+		}
+		seg.release()
+		seg.segFile = path
+	}
+	s.ready[idx] = seg
+	if seg.buf != nil {
+		s.readyBytes += int64(seg.plainLen)
+	}
+	return s.advanceLocked()
+}
+
+func (s *orderedStreamer) advanceLocked() error {
+	for s.nextWrite < s.total {
+		if s.preExisting[s.nextWrite] {
+			n, err := copySegmentToWriter(s.bw, segPath(s.work, s.nextWrite))
+			if err != nil {
+				s.writeErr = fmt.Errorf("concatenate segment %d: %w", s.nextWrite, err)
+				return s.writeErr
+			}
+			s.writtenSizes[s.nextWrite] = n
+			s.nextWrite++
+			continue
+		}
+		seg, ok := s.ready[s.nextWrite]
+		if !ok {
+			return nil
+		}
+		delete(s.ready, s.nextWrite)
+		if seg.buf != nil {
+			data := seg.buf.Bytes()[:seg.plainLen]
+			s.readyBytes -= int64(seg.plainLen)
+			_, err := s.bw.Write(data)
+			seg.release()
+			if err != nil {
+				s.writeErr = fmt.Errorf("write segment %d: %w", s.nextWrite, err)
+				return s.writeErr
+			}
+			s.writtenSizes[s.nextWrite] = int64(len(data))
+		} else {
+			n, err := copySegmentToWriter(s.bw, seg.segFile)
+			_ = os.Remove(seg.segFile)
+			if err != nil {
+				s.writeErr = fmt.Errorf("concatenate segment %d: %w", s.nextWrite, err)
+				return s.writeErr
+			}
+			s.writtenSizes[s.nextWrite] = n
+		}
+		s.nextWrite++
+	}
+	return nil
+}
+
+// spillForResume persists every completed segment (both already streamed into
+// .assembly and buffered out-of-order in RAM) as a .seg file on cancel/error.
+func (s *orderedStreamer) spillForResume() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bw != nil {
+		_ = s.bw.Flush()
+		s.bw.Reset(io.Discard)
+		hlsWriterPool.Put(s.bw)
+		s.bw = nil
+	}
+	// Persist in-memory out-of-order completed segments.
+	for idx, seg := range s.ready {
+		if seg.buf != nil {
+			_ = writeSegmentFile(s.work, segPath(s.work, idx), seg.buf.Bytes()[:seg.plainLen])
+		}
+		seg.release()
+	}
+	clear(s.ready)
+
+	// Slice already-streamed prefix back out into .seg files so Resume skips them.
+	if s.out != nil && !s.closed {
+		var off int64
+		bufPtr := transfer.GetBuffer()
+		buf := *bufPtr
+		for i := range s.nextWrite {
+			sz := s.writtenSizes[i]
+			if !s.preExisting[i] {
+				if tmp, err := os.CreateTemp(s.work, ".dl-*"); err == nil {
+					sr := io.NewSectionReader(s.out, off, sz)
+					_, cerr := io.CopyBuffer(transfer.WriterOnly{Writer: tmp}, sr, buf)
+					clerr := tmp.Close()
+					if cerr == nil && clerr == nil {
+						_ = os.Rename(tmp.Name(), segPath(s.work, i))
+					} else {
+						_ = os.Remove(tmp.Name())
+					}
+				}
+			}
+			off += sz
+		}
+		transfer.PutBuffer(bufPtr)
+		_ = s.out.Close()
+		s.closed = true
+	}
+	if s.partPath != "" {
+		_ = os.Remove(s.partPath)
+	}
+	return nil
+}
+
+func (s *orderedStreamer) commit(work, dest, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.advanceLocked(); err != nil {
+		s.cleanup()
+		return err
+	}
+	if s.bw != nil {
+		err := s.bw.Flush()
+		s.bw.Reset(io.Discard)
+		hlsWriterPool.Put(s.bw)
+		s.bw = nil
+		if err != nil {
+			s.cleanup()
+			return fmt.Errorf("flush partial file: %w", err)
+		}
+	}
+	if err := s.out.Sync(); err != nil {
+		s.cleanup()
+		return fmt.Errorf("sync partial file: %w", err)
+	}
+	if err := s.out.Close(); err != nil {
+		s.closed = true
+		s.cleanup()
+		return fmt.Errorf("close partial file: %w", err)
+	}
+	s.closed = true
+	if err := transfer.Place(s.partPath, dest, false, ErrDestinationExists); err != nil {
+		_ = os.Remove(s.partPath)
+		return err
+	}
+	s.partPath = ""
+	transfer.SyncDir(filepath.Dir(dest))
+	_ = removeWorkDir(work, owner) // dest is committed; leftovers are harmless
+	return nil
+}
+
+func writeSegmentFile(work, dst string, data []byte) error {
+	tmp, err := os.CreateTemp(work, ".dl-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, dst); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+func copySegmentToWriter(w io.Writer, path string) (int64, error) {
+	seg, err := partialfile.Open(path, os.O_RDONLY, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer seg.Close()
+	bufPtr := transfer.GetBuffer()
+	defer transfer.PutBuffer(bufPtr)
+	dst := w
+	if runtime.GOOS != "linux" {
+		dst = transfer.WriterOnly{Writer: w}
+	}
+	return io.CopyBuffer(dst, seg, *bufPtr)
+}
+
 // fetchAll downloads the pending items with bounded concurrency. The first
 // failure cancels the rest.
-func (d *downloader) fetchAll(ctx context.Context, work string, items []item, pending []int) error {
+func (d *downloader) fetchAll(ctx context.Context, work string, items []item, pending []int, streamer *orderedStreamer) error {
+	if len(pending) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	next := make(chan int)
@@ -247,7 +551,7 @@ func (d *downloader) fetchAll(ctx context.Context, work string, items []item, pe
 	for range min(d.opts.Concurrency, len(pending)) {
 		wg.Go(func() {
 			for i := range next {
-				if err := d.fetchItem(ctx, work, i, items[i]); err != nil {
+				if err := d.fetchItem(ctx, work, i, items[i], streamer); err != nil {
 					cancel(err)
 					return
 				}
@@ -267,66 +571,185 @@ feed:
 	return context.Cause(ctx)
 }
 
-// fetchItem streams one item to a temporary file in the work dir, decrypting
-// AES-128-CBC segments in flight, and renames the complete segment into place.
-func (d *downloader) fetchItem(ctx context.Context, work string, i int, it item) error {
-	var key []byte
-	if it.KeyURI != "" {
-		var err error
-		if key, err = d.key(ctx, it.KeyURI); err != nil {
+// hybridSegSink buffers segments up to maxInMemorySegment in RAM (allowing
+// zero-copy in-place AES-CBC decryption and direct in-order streaming) and
+// transparently spills to a temp file in work if a segment exceeds the cap.
+type hybridSegSink struct {
+	work     string
+	buf      *bytes.Buffer
+	spilled  *os.File
+	spilledB *bufio.Writer
+	block    cipher.Block
+	iv       []byte
+	dec      *cbcDecryptSink
+}
+
+func (h *hybridSegSink) Write(p []byte) (int, error) {
+	if h.spilled != nil {
+		if h.dec != nil {
+			return h.dec.Write(p)
+		}
+		return h.spilledB.Write(p)
+	}
+	if h.buf.Len()+len(p) <= maxInMemorySegment {
+		return h.buf.Write(p)
+	}
+	// Spill buffered bytes to a temp file and switch to streaming mode.
+	f, err := os.CreateTemp(h.work, ".dl-*")
+	if err != nil {
+		return 0, err
+	}
+	bw := hlsWriterPool.Get().(*bufio.Writer)
+	bw.Reset(f)
+	h.spilled = f
+	h.spilledB = bw
+	var dst io.Writer = bw
+	if h.block != nil {
+		h.dec = newCBCDecryptSinkWithBlock(f, bw, h.block, h.iv)
+		dst = h.dec
+	}
+	if h.buf.Len() > 0 {
+		if _, err := dst.Write(h.buf.Bytes()); err != nil {
+			return 0, err
+		}
+		h.buf.Reset()
+	}
+	return dst.Write(p)
+}
+
+func (h *hybridSegSink) reset() error {
+	if h.spilled != nil {
+		if h.dec != nil {
+			return h.dec.reset()
+		}
+		if err := h.spilled.Truncate(0); err != nil {
 			return err
 		}
-	}
-	raw, err := os.CreateTemp(work, ".dl-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(raw.Name())
-	defer raw.Close()
-
-	bw := hlsWriterPool.Get().(*bufio.Writer)
-	bw.Reset(raw)
-	defer func() {
-		bw.Reset(io.Discard)
-		hlsWriterPool.Put(bw)
-	}()
-
-	var s sink
-	var dec *cbcDecryptSink
-	if key != nil {
-		dec, err = newCBCDecryptSink(raw, bw, key, it.IV)
-		if err != nil {
-			return fmt.Errorf("segment %d: %w", i, err)
+		if _, err := h.spilled.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
-		defer dec.release()
-		s = dec
-	} else {
-		s = &bufferedFileSink{f: raw, bw: bw}
+		h.spilledB.Reset(h.spilled)
+		return nil
 	}
-
-	_, size, err := d.fetch(ctx, it.URI, "HLS segment", it.Off, it.Len, true, -1, s)
-	if err != nil {
-		return fmt.Errorf("segment %d: %w", i, err)
-	}
-	if dec != nil {
-		if err := dec.finish(); err != nil {
-			return fmt.Errorf("segment %d: %w", i, err)
-		}
-	} else if err := bw.Flush(); err != nil {
-		return fmt.Errorf("segment %d: %w", i, err)
-	}
-	if err := raw.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(raw.Name(), segPath(work, i)); err != nil {
-		return fmt.Errorf("segment %d: %w", i, err)
-	}
-	d.prog.finish(size)
+	h.buf.Reset()
 	return nil
 }
 
-// key fetches each key URI once; a failure is final for the whole download.
-func (d *downloader) key(ctx context.Context, uri string) ([]byte, error) {
+func (h *hybridSegSink) closeTemp() {
+	if h.dec != nil {
+		h.dec.release()
+		h.dec = nil
+	}
+	if h.spilledB != nil {
+		h.spilledB.Reset(io.Discard)
+		hlsWriterPool.Put(h.spilledB)
+		h.spilledB = nil
+	}
+	if h.spilled != nil {
+		name := h.spilled.Name()
+		_ = h.spilled.Close()
+		_ = os.Remove(name)
+		h.spilled = nil
+	}
+	if h.buf != nil {
+		if h.buf.Cap() <= maxInMemorySegment {
+			h.buf.Reset()
+			hlsSegBufPool.Put(h.buf)
+		}
+		h.buf = nil
+	}
+}
+
+func decryptInPlace(block cipher.Block, iv, buf []byte) (int, error) {
+	if len(buf) == 0 || len(buf)%aes.BlockSize != 0 {
+		return 0, fmt.Errorf("decrypt: ciphertext length %d is not a positive multiple of 16", len(buf))
+	}
+	cipher.NewCBCDecrypter(block, iv).CryptBlocks(buf, buf)
+	pad := int(buf[len(buf)-1])
+	if pad == 0 || pad > aes.BlockSize {
+		return 0, errors.New("decrypt: bad PKCS#7 padding (wrong key or IV?)")
+	}
+	for i := len(buf) - pad; i < len(buf); i++ {
+		if buf[i] != byte(pad) {
+			return 0, errors.New("decrypt: bad PKCS#7 padding (wrong key or IV?)")
+		}
+	}
+	return len(buf) - pad, nil
+}
+
+// fetchItem fetches one segment, decrypts AES-128-CBC in place when buffered,
+// and submits it to the in-order streamer.
+func (d *downloader) fetchItem(ctx context.Context, work string, i int, it item, streamer *orderedStreamer) error {
+	var block cipher.Block
+	if it.KeyURI != "" {
+		var err error
+		if block, err = d.keyBlock(ctx, it.KeyURI); err != nil {
+			return err
+		}
+	}
+	buf := hlsSegBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	hs := &hybridSegSink{work: work, buf: buf, block: block, iv: it.IV}
+	defer hs.closeTemp()
+
+	_, size, err := d.fetch(ctx, it.URI, "HLS segment", it.Off, it.Len, true, -1, hs)
+	if err != nil {
+		return fmt.Errorf("segment %d: %w", i, err)
+	}
+
+	if hs.spilled != nil {
+		if hs.dec != nil {
+			if err := hs.dec.finish(); err != nil {
+				return fmt.Errorf("segment %d: %w", i, err)
+			}
+			hs.dec.release()
+			hs.dec = nil
+		} else if err := hs.spilledB.Flush(); err != nil {
+			return fmt.Errorf("segment %d: %w", i, err)
+		}
+		hs.spilledB.Reset(io.Discard)
+		hlsWriterPool.Put(hs.spilledB)
+		hs.spilledB = nil
+		name := hs.spilled.Name()
+		if err := hs.spilled.Close(); err != nil {
+			_ = os.Remove(name)
+			hs.spilled = nil
+			return err
+		}
+		hs.spilled = nil
+		segFile := segPath(work, i)
+		if err := os.Rename(name, segFile); err != nil {
+			_ = os.Remove(name)
+			return fmt.Errorf("segment %d: %w", i, err)
+		}
+		if err := streamer.submit(i, &readySegment{segFile: segFile}); err != nil {
+			return err
+		}
+		d.prog.finish(size)
+		return nil
+	}
+
+	data := hs.buf.Bytes()
+	plainLen := len(data)
+	if block != nil {
+		var derr error
+		plainLen, derr = decryptInPlace(block, it.IV, data)
+		if derr != nil {
+			return fmt.Errorf("segment %d: %w", i, derr)
+		}
+	}
+	// Transfer buffer ownership to orderedStreamer.
+	outBuf := hs.buf
+	hs.buf = nil
+	if err := streamer.submit(i, &readySegment{buf: outBuf, plainLen: plainLen}); err != nil {
+		return err
+	}
+	d.prog.finish(int64(plainLen))
+	return nil
+}
+
+// keyBlock fetches each key URI once and caches its expanded AES cipher.Block.
+func (d *downloader) keyBlock(ctx context.Context, uri string) (cipher.Block, error) {
 	d.mu.Lock()
 	e := d.keys[uri]
 	if e == nil {
@@ -342,17 +765,16 @@ func (d *downloader) key(ctx context.Context, uri string) ([]byte, error) {
 		case len(body) != 16:
 			e.err = fmt.Errorf("HLS key has %d bytes, want 16", len(body))
 		default:
-			e.key = body
+			e.block, e.err = aes.NewCipher(body)
 		}
 	})
-	return e.key, e.err
+	return e.block, e.err
 }
 
 // cbcDecryptSink streams AES-128-CBC decryption with PKCS#7 padding directly
-// to bw, holding back only the final cipher block until finish().
+// to bw for huge segments that spill beyond maxInMemorySegment.
 type cbcDecryptSink struct {
-	f        *os.File
-	bw       *bufio.Writer
+	bufferedFileSink
 	block    cipher.Block
 	iv       []byte
 	mode     cipher.BlockMode
@@ -364,41 +786,42 @@ type cbcDecryptSink struct {
 	total    int64
 }
 
-func newCBCDecryptSink(f *os.File, bw *bufio.Writer, key, iv []byte) (*cbcDecryptSink, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt: %w", err)
-	}
+func newCBCDecryptSinkWithBlock(f *os.File, bw *bufio.Writer, block cipher.Block, iv []byte) *cbcDecryptSink {
 	return &cbcDecryptSink{
-		f:       f,
-		bw:      bw,
-		block:   block,
-		iv:      iv,
-		mode:    cipher.NewCBCDecrypter(block, iv),
-		scratch: hlsBufPool.Get().(*[]byte),
-	}, nil
+		bufferedFileSink: bufferedFileSink{f: f, bw: bw},
+		block:            block,
+		iv:               iv,
+		mode:             cipher.NewCBCDecrypter(block, iv),
+		scratch:          transfer.GetBuffer(),
+	}
 }
 
 func (c *cbcDecryptSink) release() {
 	if c.scratch != nil {
-		hlsBufPool.Put(c.scratch)
+		transfer.PutBuffer(c.scratch)
 		c.scratch = nil
 	}
 }
 
 func (c *cbcDecryptSink) reset() error {
-	if err := c.f.Truncate(0); err != nil {
+	if err := c.bufferedFileSink.reset(); err != nil {
 		return err
 	}
-	if _, err := c.f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	c.bw.Reset(c.f)
 	c.mode = cipher.NewCBCDecrypter(c.block, c.iv)
 	c.carryLen = 0
 	c.hasHeld = false
 	c.total = 0
 	return nil
+}
+
+func (c *cbcDecryptSink) flushHeld() error {
+	if !c.hasHeld {
+		return nil
+	}
+	var plain [aes.BlockSize]byte
+	c.mode.CryptBlocks(plain[:], c.held[:])
+	_, err := c.bw.Write(plain[:])
+	return err
 }
 
 func (c *cbcDecryptSink) Write(p []byte) (int, error) {
@@ -409,7 +832,6 @@ func (c *cbcDecryptSink) Write(p []byte) (int, error) {
 	c.total += int64(origLen)
 	out := *c.scratch
 
-	// First complete any partial block in carry.
 	if c.carryLen > 0 {
 		need := aes.BlockSize - c.carryLen
 		if len(p) < need {
@@ -420,12 +842,8 @@ func (c *cbcDecryptSink) Write(p []byte) (int, error) {
 		copy(c.carry[c.carryLen:], p[:need])
 		p = p[need:]
 		c.carryLen = 0
-		if c.hasHeld {
-			var plain [aes.BlockSize]byte
-			c.mode.CryptBlocks(plain[:], c.held[:])
-			if _, err := c.bw.Write(plain[:]); err != nil {
-				return 0, err
-			}
+		if err := c.flushHeld(); err != nil {
+			return 0, err
 		}
 		c.held = c.carry
 		c.hasHeld = true
@@ -433,14 +851,9 @@ func (c *cbcDecryptSink) Write(p []byte) (int, error) {
 
 	fullBytes := len(p) &^ (aes.BlockSize - 1)
 	if fullBytes > 0 {
-		if c.hasHeld {
-			var plain [aes.BlockSize]byte
-			c.mode.CryptBlocks(plain[:], c.held[:])
-			if _, err := c.bw.Write(plain[:]); err != nil {
-				return 0, err
-			}
+		if err := c.flushHeld(); err != nil {
+			return 0, err
 		}
-		// Decrypt all complete blocks except the last one, which becomes held.
 		toDecrypt := fullBytes - aes.BlockSize
 		off := 0
 		for off < toDecrypt {
@@ -489,20 +902,20 @@ func (c *cbcDecryptSink) finish() error {
 func segPath(work string, i int) string { return filepath.Join(work, fmt.Sprintf("%06d.seg", i)) }
 
 // prepareWorkDir keeps cached segments only for the same playlist plan.
+// Creates the directory atomically via a temporary sibling so a crash before
+// state.json is written never leaves an unrecoverable empty .hls directory.
 func prepareWorkDir(work, playlistURL, owner string, opts Options, items []item) error {
-	raw, err := json.Marshal(struct {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	if err := enc.Encode(struct {
 		Playlist  string
 		UserAgent string
 		Headers   http.Header
 		Items     []item
-	}{playlistURL, opts.UserAgent, opts.Headers, items})
-	if err != nil {
+	}{playlistURL, opts.UserAgent, opts.Headers, items}); err != nil {
 		return err
 	}
-	// Exact segment and key request URLs distinguish query-selected bytes.
-	// Persist only their fingerprint.
-	sum := sha256.Sum256(raw)
-	state := workState{Version: 2, Owner: owner, Fingerprint: hex.EncodeToString(sum[:])}
+	state := workState{Version: 2, Owner: owner, Fingerprint: hex.EncodeToString(h.Sum(nil))}
 	existing, err := readWorkState(work)
 	if err == nil && existing == state {
 		return nil
@@ -513,11 +926,20 @@ func prepareWorkDir(work, playlistURL, owner string, opts Options, items []item)
 	if err := removeWorkDir(work, owner); err != nil {
 		return err
 	}
-	if err := os.Mkdir(work, 0o755); err != nil {
+	tmpDir, err := os.MkdirTemp(filepath.Dir(work), ".hls-init-*")
+	if err != nil {
 		return fmt.Errorf("create work dir: %w", err)
 	}
 	encoded, _ := json.Marshal(state)
-	return writeFileSynced(filepath.Join(work, "state.json"), encoded)
+	if err := transfer.WriteFileAtomic(filepath.Join(tmpDir, "state.json"), encoded, ".tmp-*", false); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return fmt.Errorf("write state.json: %w", err)
+	}
+	if err := os.Rename(tmpDir, work); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return fmt.Errorf("create work dir: %w", err)
+	}
+	return nil
 }
 
 type workState struct {
@@ -584,107 +1006,6 @@ func removeWorkDir(work, owner string) error {
 		return fmt.Errorf("discard stale work dir: %w", err)
 	}
 	return nil
-}
-
-// writeFileSynced writes path atomically: temp file, fsync, rename.
-func writeFileSynced(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	return nil
-}
-
-type writerOnly struct{ io.Writer }
-
-// commit assembles the items in a fresh file inside the work directory.
-//
-// ponytail: the work dir doubles disk use until this concat; to avoid it,
-// append items to .part in order as they finish and persist an in-order
-// watermark instead of keeping per-segment files.
-func commit(work, dest, owner string, n int) error {
-	f, err := os.CreateTemp(work, ".assembly-*")
-	if err != nil {
-		return fmt.Errorf("open partial file: %w", err)
-	}
-	part := f.Name()
-	defer os.Remove(part)
-	defer f.Close()
-	bufPtr := hlsBufPool.Get().(*[]byte)
-	defer hlsBufPool.Put(bufPtr)
-	buf := *bufPtr
-	var dst io.Writer = f
-	if runtime.GOOS != "linux" {
-		// Bypass os.File.ReadFrom on non-Linux platforms where it falls back
-		// to a 32 KiB buffer instead of using buf.
-		dst = writerOnly{f}
-	}
-	for i := range n {
-		seg, err := partialfile.Open(segPath(work, i), os.O_RDONLY, 0)
-		if err != nil {
-			return err
-		}
-		_, err = io.CopyBuffer(dst, seg, buf)
-		seg.Close()
-		if err != nil {
-			return fmt.Errorf("concatenate segment %d: %w", i, err)
-		}
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync partial file: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close partial file: %w", err)
-	}
-	if err := place(part, dest); err != nil {
-		return err
-	}
-	syncDir(filepath.Dir(dest))
-	_ = removeWorkDir(work, owner) // dest is committed; leftovers are harmless
-	return nil
-}
-
-// place moves part to dest without overwriting: a hard link fails atomically
-// if dest exists; file systems without links fall back to check-then-rename.
-func place(part, dest string) error {
-	err := os.Link(part, dest)
-	if err == nil {
-		_ = os.Remove(part)
-		return nil
-	}
-	if errors.Is(err, fs.ErrExist) {
-		return ErrDestinationExists
-	}
-	if _, err := os.Lstat(dest); err == nil {
-		return ErrDestinationExists
-	}
-	if err := os.Rename(part, dest); err != nil {
-		return fmt.Errorf("rename completed file: %w", err)
-	}
-	return nil
-}
-
-// syncDir makes a rename durable; platforms that cannot sync directories are
-// ignored because the file itself is already synced.
-func syncDir(dir string) {
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 }
 
 // tracker serializes progress callbacks: every finished item reports, byte

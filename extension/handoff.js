@@ -51,15 +51,24 @@ export async function deliverHandoff(request, credential, { lookupOnly = false }
   }
 }
 
+export function bytesToHex(bytes) {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function sha256Hex(value) {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(new Uint8Array(hash));
 }
 
 export async function updateHandoffBadge(result, badge) {
   await chrome.action.setBadgeBackgroundColor({ color: badge === "✓" ? "#25723B" : "#A54025" });
   await chrome.action.setBadgeText({ text: badge });
   await chrome.action.setTitle({ title: chrome.i18n.getMessage(result) });
+}
+
+export async function recordHandoffResult(storageKey, result, badge = "!") {
+  await chrome.storage.local.set({ [storageKey]: result });
+  await updateHandoffBadge(result, badge);
 }
 
 async function requestReceipt(path, request, credential, statuses) {

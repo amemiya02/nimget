@@ -7,11 +7,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/amemiya02/nimget/internal/download"
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 const (
@@ -69,16 +68,10 @@ func ExportSources(items []download.Item) ([]byte, error) {
 
 // Write atomically replaces a queue file using a new owner-writable file.
 func Write(path string, data []byte) error {
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".nimget-queue-*")
-	if err != nil {
-		return errors.New("could not save queue file")
-	}
-	defer os.Remove(temporary.Name())
-	_, err = temporary.Write(append(data, '\n'))
-	if errors.Join(err, temporary.Sync(), temporary.Close()) != nil {
-		return errors.New("could not save queue file")
-	}
-	if err := os.Rename(temporary.Name(), path); err != nil {
+	payload := make([]byte, len(data)+1)
+	copy(payload, data)
+	payload[len(data)] = '\n'
+	if err := transfer.WriteFileAtomic(path, payload, ".nimget-queue-*", false); err != nil {
 		return errors.New("could not save queue file")
 	}
 	return nil
@@ -105,7 +98,7 @@ func ImportLegacyURLs(data []byte) ([]download.Request, error) {
 }
 
 func importData(data []byte, allowLegacyURLs bool) ([]download.Request, error) {
-	trimmed := bytes.TrimSpace(data)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		return importJSON(trimmed, allowLegacyURLs)
 	}

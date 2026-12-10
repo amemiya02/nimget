@@ -8,6 +8,37 @@ import (
 	"github.com/amemiya02/nimget/internal/download"
 )
 
+// Brute-force reference oracles kept in tests to cross-check reservationView.
+func clashes(a, b string) bool {
+	if samePath(a, b) {
+		return true
+	}
+	for _, suffix := range helperSuffixes {
+		if samePath(a+suffix, b) || samePath(a, b+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func reservationsClash(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	overlaps := func(a, b string) bool {
+		return clashes(a, b) || within(a, b) || within(b, a)
+	}
+	return overlaps(a, b) || overlaps(reservationPath(a), reservationPath(b))
+}
+
+func reservationPath(path string) string {
+	parent, err := resolveExisting(filepath.Dir(path))
+	if err != nil {
+		return path
+	}
+	return filepath.Join(parent, filepath.Base(path))
+}
+
 func TestReservationViewMatchesBruteForce(t *testing.T) {
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")

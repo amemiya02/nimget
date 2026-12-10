@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/amemiya02/nimget/internal/download"
+	"github.com/amemiya02/nimget/internal/manager"
 	"github.com/amemiya02/nimget/internal/netproxy"
 	"github.com/amemiya02/nimget/internal/service"
 	"github.com/amemiya02/nimget/internal/update"
@@ -104,51 +105,48 @@ type UpdateCheck struct {
 
 // CheckForUpdate checks immediately, even if automatic checks are off.
 func (d *Desktop) CheckForUpdate() (UpdateCheck, error) {
-	if _, err := d.manager(); err != nil {
-		return UpdateCheck{}, err
-	}
-	if d.updates == nil {
-		return UpdateCheck{}, errors.New("this build cannot check for updates")
-	}
-	release, err := d.checkReleases(true)
-	return UpdateCheck{Update: release}, err
+	return withManager(d, func(*manager.Manager) (UpdateCheck, error) {
+		if d.updates == nil {
+			return UpdateCheck{}, errors.New("this build cannot check for updates")
+		}
+		release, err := d.checkReleases(true)
+		return UpdateCheck{Update: release}, err
+	})
 }
 
 // DownloadUpdate queues the offered package through the regular download engine,
 // which verifies the published digest before completing the task.
 func (d *Desktop) DownloadUpdate(expectedVersion string) (download.Item, error) {
-	m, err := d.manager()
-	if err != nil {
-		return download.Item{}, err
-	}
-	u := d.updates
-	if u == nil {
-		return download.Item{}, errors.New("there is no update to download")
-	}
-	u.queueMu.Lock()
-	defer u.queueMu.Unlock()
-	release := u.available.Load()
-	if release == nil || release.Version != expectedVersion {
-		return download.Item{}, errors.New("the offered update has changed")
-	}
-	req, err := release.DownloadRequest(u.checker.Platform)
-	if err != nil {
-		return download.Item{}, err
-	}
-	items, err := m.List(u.ctx)
-	if err != nil {
-		return download.Item{}, err
-	}
-	for _, item := range items {
-		if item.URL != req.URL || !strings.EqualFold(item.Checksum, req.Checksum) {
-			continue
+	return withManager(d, func(m *manager.Manager) (download.Item, error) {
+		u := d.updates
+		if u == nil {
+			return download.Item{}, errors.New("there is no update to download")
 		}
-		if item.Status == download.StatusCompleted {
-			if exists, _ := downloadedFileExists(item.Destination); !exists {
+		u.queueMu.Lock()
+		defer u.queueMu.Unlock()
+		release := u.available.Load()
+		if release == nil || release.Version != expectedVersion {
+			return download.Item{}, errors.New("the offered update has changed")
+		}
+		req, err := release.DownloadRequest(u.checker.Platform)
+		if err != nil {
+			return download.Item{}, err
+		}
+		items, err := m.List(u.ctx)
+		if err != nil {
+			return download.Item{}, err
+		}
+		for _, item := range items {
+			if item.URL != req.URL || !strings.EqualFold(item.Checksum, req.Checksum) {
 				continue
 			}
+			if item.Status == download.StatusCompleted {
+				if exists, _ := downloadedFileExists(item.Destination); !exists {
+					continue
+				}
+			}
+			return item, nil
 		}
-		return item, nil
-	}
-	return m.Add(u.ctx, req)
+		return m.Add(u.ctx, req)
+	})
 }

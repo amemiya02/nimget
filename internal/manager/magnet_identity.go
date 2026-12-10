@@ -79,6 +79,7 @@ func (m *Manager) reconcileMagnetIdentity(ctx context.Context, j *job, verified 
 	if err := m.repo.UpdateMagnetOwnership(ctx, owner, duplicates); err != nil {
 		return err
 	}
+	m.noteItemsBatchLocked(append([]download.Item{owner}, duplicates...))
 	m.publish(download.EventUpdated, owner)
 	if running := m.active[owner.ID]; running != nil {
 		running.item = owner

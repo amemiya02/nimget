@@ -2,7 +2,12 @@ package manager
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/amemiya02/nimget/internal/download"
@@ -29,22 +34,107 @@ type batchGetStore interface {
 	GetPublicMany(context.Context, []string) ([]download.Item, error)
 }
 
-// reservationIndex indexes reserved download destinations by parent directory
-// and folded basename so collision checks avoid O(N) EvalSymlinks scans.
-// Guarded by Manager.mu.
+type slotKey struct {
+	fdir  string
+	fstem string
+	fext  string
+}
+
+type slotTracker struct {
+	taken    map[int]int
+	nextFree int
+}
+
+// ownerSet tracks one or more task IDs claiming the same folded destination
+// without allocating a slice for the common single-owner case.
+type ownerSet struct {
+	first string
+	more  []string
+}
+
+func (o ownerSet) add(id string) ownerSet {
+	if o.first == "" {
+		o.first = id
+		return o
+	}
+	if o.first == id {
+		return o
+	}
+	for _, existing := range o.more {
+		if existing == id {
+			return o
+		}
+	}
+	o.more = append(o.more, id)
+	return o
+}
+
+func (o ownerSet) remove(id string) (ownerSet, bool) {
+	if o.first == id {
+		if len(o.more) == 0 {
+			return ownerSet{}, true
+		}
+		o.first = o.more[0]
+		o.more = o.more[1:]
+		return o, false
+	}
+	for i, existing := range o.more {
+		if existing == id {
+			o.more = append(o.more[:i], o.more[i+1:]...)
+			break
+		}
+	}
+	return o, o.first == ""
+}
+
+func (o ownerSet) anyExcept(excludeID string) string {
+	if o.first != "" && o.first != excludeID {
+		return o.first
+	}
+	for _, id := range o.more {
+		if id != "" && id != excludeID {
+			return id
+		}
+	}
+	return ""
+}
+
+// parseNumberedBase splits "foo.bin" -> ("foo", ".bin", 0) and
+// "foo (12).bin" -> ("foo", ".bin", 12) for O(1) lowest-free-slot lookup.
+func parseNumberedBase(fbase string) (fstem, fext string, slot int) {
+	fext = filepath.Ext(fbase)
+	base := strings.TrimSuffix(fbase, fext)
+	if len(base) >= 4 && base[len(base)-1] == ')' {
+		if open := strings.LastIndex(base, " ("); open > 0 {
+			numStr := base[open+2 : len(base)-1]
+			if n, err := strconv.Atoi(numStr); err == nil && n > 0 && strconv.Itoa(n) == numStr {
+				return base[:open], fext, n
+			}
+		}
+	}
+	return base, fext, 0
+}
+
+// reservationIndex indexes reserved download destinations by parent directory,
+// folded basename, strict ancestor counts, and per-stem lowest-free-slot
+// watermarks (Variant 2B) so collision checks run in O(1). Guarded by Manager.mu.
 type reservationIndex struct {
-	loaded   bool
-	version  uint64
-	byID     map[string]string
-	rawDirOf map[string]string            // folded parent dir -> original parent dir
-	dirFiles map[string]map[string]string // folded parent dir -> folded base -> task ID
+	loaded         bool
+	version        uint64
+	byID           map[string]string
+	rawDirOf       map[string]string              // folded parent dir -> original parent dir
+	dirFiles       map[string]map[string]ownerSet // folded parent dir -> folded base -> task IDs
+	ancestorCounts map[string]int                 // folded strict ancestor dir -> count of descendant reservations
+	slots          map[slotKey]*slotTracker       // (fdir, fstem, fext) -> occupied numbered slots & lowest-free watermark
 }
 
 func newReservationIndex() *reservationIndex {
 	return &reservationIndex{
-		byID:     make(map[string]string),
-		rawDirOf: make(map[string]string),
-		dirFiles: make(map[string]map[string]string),
+		byID:           make(map[string]string),
+		rawDirOf:       make(map[string]string),
+		dirFiles:       make(map[string]map[string]ownerSet),
+		ancestorCounts: make(map[string]int),
+		slots:          make(map[slotKey]*slotTracker),
 	}
 }
 
@@ -52,10 +142,28 @@ func (idx *reservationIndex) reset(entries []download.DestinationEntry) {
 	clear(idx.byID)
 	clear(idx.rawDirOf)
 	clear(idx.dirFiles)
+	clear(idx.ancestorCounts)
+	clear(idx.slots)
 	for _, e := range entries {
 		if e.Destination != "" {
 			idx.set(e.ID, e.Destination)
 		}
+	}
+}
+
+func (idx *reservationIndex) addAncestors(dir string, delta int) {
+	for p := dir; ; {
+		fp := foldCase(p)
+		if next := idx.ancestorCounts[fp] + delta; next <= 0 {
+			delete(idx.ancestorCounts, fp)
+		} else {
+			idx.ancestorCounts[fp] = next
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return
+		}
+		p = parent
 	}
 }
 
@@ -79,10 +187,23 @@ func (idx *reservationIndex) set(id, dest string) {
 	}
 	files := idx.dirFiles[fdir]
 	if files == nil {
-		files = make(map[string]string)
+		files = make(map[string]ownerSet)
 		idx.dirFiles[fdir] = files
 	}
-	files[fbase] = id
+	files[fbase] = files[fbase].add(id)
+	idx.addAncestors(dir, 1)
+
+	fstem, fext, slot := parseNumberedBase(fbase)
+	key := slotKey{fdir, fstem, fext}
+	tr := idx.slots[key]
+	if tr == nil {
+		tr = &slotTracker{taken: make(map[int]int)}
+		idx.slots[key] = tr
+	}
+	tr.taken[slot]++
+	for tr.taken[tr.nextFree] > 0 {
+		tr.nextFree++
+	}
 }
 
 func (idx *reservationIndex) remove(id string) {
@@ -91,15 +212,38 @@ func (idx *reservationIndex) remove(id string) {
 		return
 	}
 	delete(idx.byID, id)
-	fdir := foldCase(filepath.Dir(prev))
+	dir := filepath.Dir(prev)
+	fdir := foldCase(dir)
 	fbase := foldCase(filepath.Base(prev))
 	if files := idx.dirFiles[fdir]; files != nil {
-		if files[fbase] == id {
-			delete(files, fbase)
+		if cur, ok := files[fbase]; ok {
+			next, empty := cur.remove(id)
+			if empty {
+				delete(files, fbase)
+			} else {
+				files[fbase] = next
+			}
 		}
 		if len(files) == 0 {
 			delete(idx.dirFiles, fdir)
 			delete(idx.rawDirOf, fdir)
+		}
+	}
+	idx.addAncestors(dir, -1)
+
+	fstem, fext, slot := parseNumberedBase(fbase)
+	key := slotKey{fdir, fstem, fext}
+	if tr := idx.slots[key]; tr != nil {
+		if tr.taken[slot] <= 1 {
+			delete(tr.taken, slot)
+			if slot < tr.nextFree {
+				tr.nextFree = slot
+			}
+		} else {
+			tr.taken[slot]--
+		}
+		if len(tr.taken) == 0 {
+			delete(idx.slots, key)
 		}
 	}
 }
@@ -107,19 +251,21 @@ func (idx *reservationIndex) remove(id string) {
 // reservationView resolves each unique parent directory's symlinks once for
 // the duration of one Add or destination-reservation call.
 type reservationView struct {
-	idx       *reservationIndex
-	realDirOf map[string]string   // folded raw parent dir -> resolved real parent dir
-	byRealDir map[string][]string // folded resolved real parent dir -> list of folded raw parent dirs
-	dirCache  map[string]string   // candidate raw dir -> resolved real dir
+	idx                  *reservationIndex
+	realDirOf            map[string]string   // folded raw parent dir -> resolved real parent dir
+	byRealDir            map[string][]string // folded resolved real parent dir -> list of folded raw parent dirs
+	resolvedAncestorDirs map[string][]string // folded strict resolved ancestor -> list of folded raw parent dirs below/at it
+	dirCache             map[string]string   // candidate raw dir -> resolved real dir
 }
 
 func newReservationView(idx *reservationIndex) *reservationView {
 	n := len(idx.rawDirOf)
 	v := &reservationView{
-		idx:       idx,
-		realDirOf: make(map[string]string, n),
-		byRealDir: make(map[string][]string, n),
-		dirCache:  make(map[string]string, n+1),
+		idx:                  idx,
+		realDirOf:            make(map[string]string, n),
+		byRealDir:            make(map[string][]string, n),
+		resolvedAncestorDirs: make(map[string][]string, n),
+		dirCache:             make(map[string]string, n+1),
 	}
 	for fdir, rawDir := range idx.rawDirOf {
 		realDir := rawDir
@@ -130,6 +276,15 @@ func newReservationView(idx *reservationIndex) *reservationView {
 		v.dirCache[rawDir] = realDir
 		freal := foldCase(realDir)
 		v.byRealDir[freal] = append(v.byRealDir[freal], fdir)
+		for p := realDir; ; {
+			fp := foldCase(p)
+			v.resolvedAncestorDirs[fp] = append(v.resolvedAncestorDirs[fp], fdir)
+			parent := filepath.Dir(p)
+			if parent == p {
+				break
+			}
+			p = parent
+		}
 	}
 	return v
 }
@@ -146,19 +301,19 @@ func (v *reservationView) resolveDir(rawDir string) string {
 	return realDir
 }
 
-func clashInDir(files map[string]string, fbase, excludeID string) string {
+func clashInDir(files map[string]ownerSet, fbase, excludeID string) string {
 	if len(files) == 0 {
 		return ""
 	}
-	if id := files[fbase]; id != "" && id != excludeID {
+	if id := files[fbase].anyExcept(excludeID); id != "" {
 		return id
 	}
 	for _, suffix := range helperSuffixes {
-		if id := files[fbase+suffix]; id != "" && id != excludeID {
+		if id := files[fbase+suffix].anyExcept(excludeID); id != "" {
 			return id
 		}
 		if trimmed, ok := strings.CutSuffix(fbase, suffix); ok {
-			if id := files[trimmed]; id != "" && id != excludeID {
+			if id := files[trimmed].anyExcept(excludeID); id != "" {
 				return id
 			}
 		}
@@ -166,8 +321,33 @@ func clashInDir(files map[string]string, fbase, excludeID string) string {
 	return ""
 }
 
+func (v *reservationView) descendantOwner(fcand, fcandRes, excludeID string) string {
+	if v.idx.ancestorCounts[fcand] > 0 {
+		for fdir, files := range v.idx.dirFiles {
+			rawDir := v.idx.rawDirOf[fdir]
+			if samePath(fcand, rawDir) || within(fcand, rawDir) {
+				for _, owners := range files {
+					if id := owners.anyExcept(excludeID); id != "" {
+						return id
+					}
+				}
+			}
+		}
+	}
+	if fdirs := v.resolvedAncestorDirs[fcandRes]; len(fdirs) > 0 {
+		for _, fdir := range fdirs {
+			for _, owners := range v.idx.dirFiles[fdir] {
+				if id := owners.anyExcept(excludeID); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // owner returns the ID of an existing reservation that clashes with candidate
-// (ignoring excludeID), matching reservationsClash semantics exactly.
+// (ignoring excludeID), matching reservationsClash semantics exactly in O(1).
 func (v *reservationView) owner(candidate, excludeID string) string {
 	if candidate == "" || len(v.idx.dirFiles) == 0 {
 		return ""
@@ -194,46 +374,46 @@ func (v *reservationView) owner(candidate, excludeID string) string {
 	}
 
 	// 3. An existing reservation is a strict ancestor of candidate (raw).
-	for p := candDir; ; {
+	if id := v.rawAncestorOwner(candDir, excludeID); id != "" {
+		return id
+	}
+
+	// 4. An existing reservation is a strict ancestor of candidate (resolved).
+	if id := v.resolvedAncestorOwner(candRealDir, excludeID); id != "" {
+		return id
+	}
+
+	// 5. Candidate is a strict ancestor of an existing reservation (O(1) fast path).
+	return v.descendantOwner(foldCase(candidate), foldCase(candRes), excludeID)
+}
+
+func (v *reservationView) rawAncestorOwner(dir, excludeID string) string {
+	for p := dir; ; {
 		parent := filepath.Dir(p)
 		if parent == p {
-			break
+			return ""
 		}
-		if id := v.idx.dirFiles[foldCase(parent)][foldCase(filepath.Base(p))]; id != "" && id != excludeID {
+		if id := v.idx.dirFiles[foldCase(parent)][foldCase(filepath.Base(p))].anyExcept(excludeID); id != "" {
 			return id
 		}
 		p = parent
 	}
+}
 
-	// 4. An existing reservation is a strict ancestor of candidate (resolved).
-	for p := candRealDir; ; {
+func (v *reservationView) resolvedAncestorOwner(dir, excludeID string) string {
+	for p := dir; ; {
 		parent := filepath.Dir(p)
 		if parent == p {
-			break
+			return ""
 		}
 		fbase := foldCase(filepath.Base(p))
 		for _, fdir := range v.byRealDir[foldCase(parent)] {
-			if id := v.idx.dirFiles[fdir][fbase]; id != "" && id != excludeID {
+			if id := v.idx.dirFiles[fdir][fbase].anyExcept(excludeID); id != "" {
 				return id
 			}
 		}
 		p = parent
 	}
-
-	// 5. Candidate is a strict ancestor of an existing reservation (raw or resolved).
-	for fdir, files := range v.idx.dirFiles {
-		rawDir := v.idx.rawDirOf[fdir]
-		realDir := v.realDirOf[fdir]
-		if samePath(candidate, rawDir) || within(candidate, rawDir) ||
-			samePath(candRes, realDir) || within(candRes, realDir) {
-			for _, id := range files {
-				if id != excludeID {
-					return id
-				}
-			}
-		}
-	}
-	return ""
 }
 
 // dirBlocked reports whether dir equals or lies inside any existing resolved
@@ -242,20 +422,106 @@ func (v *reservationView) dirBlocked(dir, excludeID string) bool {
 	if dir == "" || len(v.idx.dirFiles) == 0 {
 		return false
 	}
-	for p := filepath.Clean(dir); ; {
-		parent := filepath.Dir(p)
-		if parent == p {
-			break
+	return v.resolvedAncestorOwner(filepath.Clean(dir), excludeID) != ""
+}
+
+// freeName finds the lowest free numbered candidate in dir using the O(1)
+// lowest-free-slot watermark when excludeID == "" (plus ReadDir snapshot
+// fallback when multiple unmanaged files collide on disk).
+func (v *reservationView) freeName(dir, name, excludeID string) (string, error) {
+	cleanDir := filepath.Clean(dir)
+	fCandDir := foldCase(cleanDir)
+	candRealDir := v.resolveDir(cleanDir)
+	fCandRealDir := foldCase(candRealDir)
+
+	// If an existing reservation is already an ancestor of dir, no candidate inside dir is free.
+	if v.rawAncestorOwner(cleanDir, excludeID) != "" || v.resolvedAncestorOwner(candRealDir, excludeID) != "" {
+		return "", fmt.Errorf("no free file name for %s in %s", name, dir)
+	}
+
+	rawFiles := v.idx.dirFiles[fCandDir]
+	realDirs := v.byRealDir[fCandRealDir]
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	start := 0
+	// Only jump via the watermark when excludeID == "" (otherwise excludeID might own a slot < nextFree).
+	if excludeID == "" && len(rawFiles) > 0 {
+		if tr := v.idx.slots[slotKey{fCandDir, foldCase(stem), foldCase(ext)}]; tr != nil {
+			start = tr.nextFree
 		}
-		fbase := foldCase(filepath.Base(p))
-		for _, fdir := range v.byRealDir[foldCase(parent)] {
-			if id := v.idx.dirFiles[fdir][fbase]; id != "" && id != excludeID {
-				return true
+	}
+
+	var diskSet map[string]struct{}
+	diskHits := 0
+	for i := start; i < 1000000; i++ {
+		candidate := name
+		if i > 0 {
+			candidate = stem + " (" + strconv.Itoa(i) + ")" + ext
+		}
+		fbase := foldCase(candidate)
+		if clashInDir(rawFiles, fbase, excludeID) != "" {
+			continue
+		}
+		blocked := false
+		for _, fdir := range realDirs {
+			if clashInDir(v.idx.dirFiles[fdir], fbase, excludeID) != "" {
+				blocked = true
+				break
 			}
 		}
-		p = parent
+		if blocked {
+			continue
+		}
+		dest := filepath.Join(cleanDir, candidate)
+		if v.descendantOwner(foldCase(dest), foldCase(filepath.Join(candRealDir, candidate)), excludeID) != "" {
+			continue
+		}
+		if diskSet != nil {
+			if _, ok := diskSet[fbase]; ok {
+				continue
+			}
+			helperBusy := false
+			for _, suffix := range helperSuffixes {
+				if _, ok := diskSet[fbase+suffix]; ok {
+					helperBusy = true
+					break
+				}
+			}
+			if !helperBusy {
+				return dest, nil
+			}
+			continue
+		}
+		free := true
+		if _, err := os.Lstat(dest); err == nil {
+			free = false
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("check destination: %w", err)
+		}
+		if free {
+			for _, suffix := range helperSuffixes {
+				if _, err := os.Lstat(dest + suffix); err == nil {
+					free = false
+					break
+				} else if !errors.Is(err, fs.ErrNotExist) {
+					return "", fmt.Errorf("check destination: %w", err)
+				}
+			}
+		}
+		if free {
+			return dest, nil
+		}
+		diskHits++
+		if diskHits == 4 {
+			if entries, err := os.ReadDir(cleanDir); err == nil {
+				diskSet = make(map[string]struct{}, len(entries))
+				for _, e := range entries {
+					diskSet[foldCase(e.Name())] = struct{}{}
+				}
+			}
+		}
 	}
-	return false
+	return "", fmt.Errorf("no free file name for %s in %s", name, dir)
 }
 
 // reservationViewLocked returns a view synchronized with the repository.
@@ -287,26 +553,23 @@ func (m *Manager) reservationViewLocked(ctx context.Context) (*reservationView, 
 	return newReservationView(idx), nil
 }
 
-// noteDestinationAdded updates the cached index in place when no external
+// syncReservationLocked applies an in-place reservation update when no external
 // mutation happened concurrently. The caller holds m.mu.
-func (m *Manager) noteDestinationLocked(id, dest string) {
+func (m *Manager) syncReservationLocked(apply func()) {
 	ds, ok := m.repo.(destinationStore)
 	if !ok || !m.reservations.loaded {
 		return
 	}
 	if ds.DestinationVersion() == m.reservations.version+1 {
-		m.reservations.set(id, dest)
+		apply()
 		m.reservations.version++
 	}
 }
 
+func (m *Manager) noteDestinationLocked(id, dest string) {
+	m.syncReservationLocked(func() { m.reservations.set(id, dest) })
+}
+
 func (m *Manager) noteDestinationDeletedLocked(id string) {
-	ds, ok := m.repo.(destinationStore)
-	if !ok || !m.reservations.loaded {
-		return
-	}
-	if ds.DestinationVersion() == m.reservations.version+1 {
-		m.reservations.remove(id)
-		m.reservations.version++
-	}
+	m.syncReservationLocked(func() { m.reservations.remove(id) })
 }

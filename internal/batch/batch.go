@@ -19,10 +19,18 @@ import (
 // MaxURLs caps one expansion.
 const MaxURLs = 10000
 
-// Is reports whether text contains a batch group.
+// Is reports whether text contains at least one multi-value batch group.
 func Is(text string) bool {
 	parts, err := parse(text)
-	return err == nil && len(parts) > 1
+	if err != nil {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // Expand returns every URL the pattern describes, in order.
@@ -51,9 +59,41 @@ func Expand(pattern string) ([]string, error) {
 	return out, nil
 }
 
+// ipv6AuthorityEnd returns the byte offset after an IPv6 literal host such as
+// "http://[::1]:8080" so its brackets are kept as literal host text.
+func ipv6AuthorityEnd(pattern string) int {
+	scheme := strings.Index(pattern, "://")
+	if scheme < 0 {
+		return 0
+	}
+	hostStart := scheme + 3
+	// Skip optional userinfo@
+	slash := strings.IndexByte(pattern[hostStart:], '/')
+	authEnd := len(pattern)
+	if slash >= 0 {
+		authEnd = hostStart + slash
+	}
+	if at := strings.LastIndexByte(pattern[hostStart:authEnd], '@'); at >= 0 {
+		hostStart += at + 1
+	}
+	if hostStart < authEnd && pattern[hostStart] == '[' {
+		if closeRel := strings.IndexByte(pattern[hostStart:authEnd], ']'); closeRel > 0 {
+			inner := pattern[hostStart+1 : hostStart+closeRel]
+			if strings.ContainsRune(inner, ':') && !strings.ContainsRune(inner, '-') {
+				return hostStart + closeRel + 1
+			}
+		}
+	}
+	return 0
+}
+
 // parse splits the pattern into literal parts (one choice) and groups.
 func parse(pattern string) ([][]string, error) {
 	var parts [][]string
+	if prefixEnd := ipv6AuthorityEnd(pattern); prefixEnd > 0 {
+		parts = append(parts, []string{pattern[:prefixEnd]})
+		pattern = pattern[prefixEnd:]
+	}
 	for len(pattern) > 0 {
 		i := strings.IndexAny(pattern, "[{")
 		if i < 0 {
@@ -75,6 +115,12 @@ func parse(pattern string) ([][]string, error) {
 		var choices []string
 		var err error
 		if closer == '}' {
+			if !strings.ContainsRune(body, ',') {
+				// Single-token "{uuid}" is a literal path/query segment, not a batch group.
+				parts = append(parts, []string{pattern[i : i+j+1]})
+				pattern = pattern[i+j+1:]
+				continue
+			}
 			choices = strings.Split(body, ",")
 		} else {
 			choices, err = rangeChoices(body)

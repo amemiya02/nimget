@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 )
 
 // resolveRoots returns the absolute, symlink-resolved download roots.
@@ -71,32 +72,88 @@ func confine(roots []string, destination string) (string, error) {
 	return destination, nil
 }
 
+type autostartCache struct {
+	key  string
+	dirs []string
+}
+
+var cachedAutostart atomic.Pointer[autostartCache]
+
+func resolvedAutostartDirs() []string {
+	home, _ := os.UserHomeDir()
+	key := home + "\x00" + os.Getenv("APPDATA") + "\x00" + os.Getenv("ProgramData")
+	if c := cachedAutostart.Load(); c != nil && c.key == key {
+		return c.dirs
+	}
+	raw := autostartDirs()
+	resolved := make([]string, 0, len(raw))
+	for _, dir := range raw {
+		if r, err := resolveExisting(dir); err == nil {
+			resolved = append(resolved, r)
+		}
+	}
+	cachedAutostart.Store(&autostartCache{key: key, dirs: resolved})
+	return resolved
+}
+
 func inAutostart(path string) bool {
-	for _, dir := range autostartDirs() {
-		if resolved, err := resolveExisting(dir); err == nil && (samePath(resolved, path) || within(resolved, path)) {
+	for _, resolved := range resolvedAutostartDirs() {
+		if samePath(resolved, path) || within(resolved, path) {
 			return true
 		}
 	}
 	return false
 }
 
-// resolveExisting follows symlinks in the longest existing prefix of path and
-// re-appends the components that do not exist yet.
+// resolveExisting follows symlinks in the longest existing prefix of path
+// (including dangling symlinks) and re-appends the components that do not exist yet.
 func resolveExisting(path string) (string, error) {
+	return resolveExistingDepth(path, 0)
+}
+
+func resolveExistingDepth(path string, depth int) (string, error) {
+	const maxSymlinkHops = 40
+	if depth > maxSymlinkHops {
+		return "", errors.New("too many symbolic link levels")
+	}
 	var missing []string
 	for {
 		real, err := filepath.EvalSymlinks(path)
 		if err == nil {
-			return filepath.Join(append([]string{real}, missing...)...), nil
+			if len(missing) == 0 {
+				return real, nil
+			}
+			parts := make([]string, 1+len(missing))
+			parts[0] = real
+			for i := range missing {
+				parts[1+i] = missing[len(missing)-1-i]
+			}
+			return filepath.Join(parts...), nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return "", err
+		}
+		// Detect dangling symlinks: EvalSymlinks returns ErrNotExist when a
+		// symlink's target does not exist yet, so resolve the link target.
+		if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(path)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(path), target)
+			}
+			target = filepath.Clean(target)
+			for i := len(missing) - 1; i >= 0; i-- {
+				target = filepath.Join(target, missing[i])
+			}
+			return resolveExistingDepth(target, depth+1)
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
 			return "", err
 		}
-		missing = append([]string{filepath.Base(path)}, missing...)
+		missing = append(missing, filepath.Base(path))
 		path = parent
 	}
 }

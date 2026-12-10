@@ -9,13 +9,9 @@ import (
 // useSystem pins the system-settings cache to s for the duration of the test.
 func useSystem(t *testing.T, s *settings) {
 	t.Helper()
-	sys.mu.Lock()
-	sys.s, sys.at = s, time.Now()
-	sys.mu.Unlock()
+	sys.cached.Store(&cachedSystem{s: s, at: time.Now()})
 	t.Cleanup(func() {
-		sys.mu.Lock()
-		sys.s, sys.at = nil, time.Time{}
-		sys.mu.Unlock()
+		sys.cached.Store(nil)
 	})
 }
 

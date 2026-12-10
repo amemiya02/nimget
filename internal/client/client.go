@@ -60,20 +60,13 @@ func (c *Client) PutSettings(ctx context.Context, s settings.Settings) (settings
 	return saved, err
 }
 
-func (c *Client) Pause(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodPost, "/v1/downloads/"+url.PathEscape(id)+":pause", nil, http.StatusNoContent, nil)
-}
+func (c *Client) Pause(ctx context.Context, id string) error   { return c.command(ctx, id, "pause") }
+func (c *Client) Resume(ctx context.Context, id string) error  { return c.command(ctx, id, "resume") }
+func (c *Client) Retry(ctx context.Context, id string) error   { return c.command(ctx, id, "retry") }
+func (c *Client) Restart(ctx context.Context, id string) error { return c.command(ctx, id, "restart") }
 
-func (c *Client) Resume(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodPost, "/v1/downloads/"+url.PathEscape(id)+":resume", nil, http.StatusNoContent, nil)
-}
-
-func (c *Client) Retry(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodPost, "/v1/downloads/"+url.PathEscape(id)+":retry", nil, http.StatusNoContent, nil)
-}
-
-func (c *Client) Restart(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodPost, "/v1/downloads/"+url.PathEscape(id)+":restart", nil, http.StatusNoContent, nil)
+func (c *Client) command(ctx context.Context, id, verb string) error {
+	return c.do(ctx, http.MethodPost, "/v1/downloads/"+url.PathEscape(id)+":"+verb, nil, http.StatusNoContent, nil)
 }
 
 func (c *Client) Delete(ctx context.Context, id string, removeFiles bool) error {

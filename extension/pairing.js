@@ -1,8 +1,12 @@
 const serviceURL = new URL("http://127.0.0.1:51000/v1/extension/");
 const storageKey = "pairingCredential";
 
+function trustLocalStorage() {
+  return chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+}
+
 export async function readCredential() {
-  await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  await trustLocalStorage();
   const stored = await chrome.storage.local.get(storageKey);
   return stored[storageKey];
 }
@@ -59,7 +63,7 @@ export async function pairingStatus() {
 }
 
 export async function requestPairing() {
-  await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  await trustLocalStorage();
   const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
@@ -78,12 +82,11 @@ function sendPairingRequest(token) {
 // automatic connection off. A denied or revoked pairing stays as it is until
 // the user asks again from the popup.
 export async function ensurePaired() {
-  const token = await readCredential();
-  const current = token ? await requestExtension("pairing/status", {}, token) : { status: "disconnected" };
+  const current = await pairingStatus();
   if (current.status === "disconnected") return requestPairing();
   // Asking again with the same credential returns the same request, which
   // NimGet approves if automatic connection was turned on since.
-  if (current.status === "awaiting-approval") return sendPairingRequest(token);
+  if (current.status === "awaiting-approval") return sendPairingRequest(await readCredential());
   return current;
 }
 

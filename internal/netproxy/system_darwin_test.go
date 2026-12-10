@@ -5,7 +5,6 @@ package netproxy
 import (
 	"net/http"
 	"testing"
-	"time"
 )
 
 func TestReadSystemDarwin(t *testing.T) {
@@ -13,13 +12,9 @@ func TestReadSystemDarwin(t *testing.T) {
 		t.Fatalf("readSystem: %v", err)
 	}
 
-	sys.mu.Lock()
-	sys.s, sys.at = nil, time.Time{} // force a fresh read
-	sys.mu.Unlock()
+	sys.cached.Store(nil) // force a fresh read
 	t.Cleanup(func() {
-		sys.mu.Lock()
-		sys.s, sys.at = nil, time.Time{}
-		sys.mu.Unlock()
+		sys.cached.Store(nil)
 	})
 
 	req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)

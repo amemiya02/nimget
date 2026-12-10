@@ -2,7 +2,11 @@
 
 package engine
 
-import "golang.org/x/sys/unix"
+import (
+	"math"
+
+	"golang.org/x/sys/unix"
+)
 
 // freeSpace returns the bytes available to this user on dir's file system.
 func freeSpace(dir string) (int64, error) {
@@ -10,5 +14,13 @@ func freeSpace(dir string) (int64, error) {
 	if err := unix.Statfs(dir, &st); err != nil {
 		return 0, err
 	}
-	return int64(st.Bavail) * int64(st.Bsize), nil //nolint:unconvert // field types vary by platform
+	bavail := uint64(st.Bavail) //nolint:unconvert // field types vary by platform
+	bsize := uint64(st.Bsize)   //nolint:unconvert // field types vary by platform
+	if bsize == 0 || bavail == 0 {
+		return 0, nil
+	}
+	if bavail > uint64(math.MaxInt64)/bsize {
+		return math.MaxInt64, nil
+	}
+	return int64(bavail * bsize), nil
 }

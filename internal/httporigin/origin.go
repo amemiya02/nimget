@@ -32,12 +32,12 @@ func Client(client *http.Client) *http.Client {
 			return errors.New("stopped after 10 redirects")
 		}
 		origin := via[0].URL
-		if !same(req.URL, origin) {
+		if !Same(req.URL, origin) {
 			strip(req, via[len(via)-1].URL)
 			return nil
 		}
 		for _, previous := range via[1:] {
-			if !same(previous.URL, origin) {
+			if !Same(previous.URL, origin) {
 				// Go builds each hop from the initial headers. Once the
 				// chain crosses an origin, even a return to it stays stripped.
 				strip(req, via[len(via)-1].URL)
@@ -51,12 +51,13 @@ func Client(client *http.Client) *http.Client {
 
 // Restrict removes credentials from requests outside their intended origin.
 func Restrict(req *http.Request, origin *url.URL) {
-	if !same(req.URL, origin) {
+	if !Same(req.URL, origin) {
 		strip(req, origin)
 	}
 }
 
-func same(a, b *url.URL) bool {
+// Same reports whether two URLs share the same HTTP security origin.
+func Same(a, b *url.URL) bool {
 	return a != nil && b != nil &&
 		strings.EqualFold(a.Scheme, b.Scheme) &&
 		hostname(a) == hostname(b) &&
@@ -101,8 +102,8 @@ func strip(req *http.Request, previous *url.URL) {
 				continue
 			}
 			ref, err := url.Parse(values[0])
-			if err == nil && ref.Host != "" && (ref.Scheme == "http" || ref.Scheme == "https") &&
-				(req.URL.Scheme != "http" || previous == nil || previous.Scheme != "https") {
+			downgrade := strings.EqualFold(req.URL.Scheme, "http") && previous != nil && strings.EqualFold(previous.Scheme, "https")
+			if err == nil && ref.Host != "" && (ref.Scheme == "http" || ref.Scheme == "https") && !downgrade {
 				// A referrer's path, query and user info can also contain credentials.
 				req.Header[name] = []string{ref.Scheme + "://" + ref.Host + "/"}
 				continue

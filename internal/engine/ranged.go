@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/amemiya02/nimget/internal/logging"
 	"github.com/amemiya02/nimget/internal/partialfile"
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 var (
@@ -50,7 +50,7 @@ type rangedRun struct {
 	baseBytes int64
 }
 
-func (j *job) ranged(ctx context.Context, info probeInfo) error {
+func (j *job) ranged(ctx context.Context, info probeInfo) (*os.File, error) {
 	e := j.engine
 	want := checkpoint{
 		Version: checkpointVersion, Identity: j.identity, Size: info.size,
@@ -58,9 +58,14 @@ func (j *job) ranged(ctx context.Context, info probeInfo) error {
 	}
 	f, remaining, err := j.openPart(ctx, info, &want)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer f.Close()
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			_ = f.Close()
+		}
+	}()
 	j.progress.total.Store(info.size)
 	j.progress.completed.Store(info.size - totalSize(remaining))
 
@@ -109,20 +114,21 @@ func (j *job) ranged(ctx context.Context, info probeInfo) error {
 	if (cause != nil && !errors.Is(cause, context.Canceled)) || ctx.Err() != nil || len(left) > 0 {
 		cpErr := r.checkpoint()
 		if cause != nil && !errors.Is(cause, context.Canceled) {
-			return errors.Join(cause, cpErr)
+			return nil, errors.Join(cause, cpErr)
 		}
 		if err := ctx.Err(); err != nil {
-			return errors.Join(err, cpErr)
+			return nil, errors.Join(err, cpErr)
 		}
 		if cpErr != nil {
-			return cpErr
+			return nil, cpErr
 		}
-		return fmt.Errorf("download stopped with %d bytes left", totalSize(left))
+		return nil, fmt.Errorf("download stopped with %d bytes left", totalSize(left))
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync partial file: %w", err)
+		return nil, fmt.Errorf("sync partial file: %w", err)
 	}
-	return f.Close()
+	keepOpen = true
+	return f, nil
 }
 
 // openPart resumes a compatible checkpoint or creates a preallocated .part
@@ -174,8 +180,8 @@ func (j *job) openPart(ctx context.Context, source probeInfo, want *checkpoint) 
 	} else if err := j.discard(); err != nil {
 		return nil, nil, err
 	}
-	if free, err := freeSpace(filepath.Dir(j.part)); err == nil && free < want.Size+freeSpaceMargin {
-		return nil, nil, fmt.Errorf("%w: need %d bytes plus margin, %d available", ErrInsufficientSpace, want.Size, free)
+	if err := j.checkFreeSpace(want.Size); err != nil {
+		return nil, nil, err
 	}
 	remaining := []interval{{0, want.Size}}
 	want.Remaining = remaining
@@ -222,9 +228,9 @@ func (r *rangedRun) verifyPartial(ctx context.Context, cp checkpoint, want *chec
 // the file, updating progress, or changing the old checkpoint on interruption.
 func (r *rangedRun) verifySaved(ctx context.Context, cp checkpoint) error {
 	sort.Slice(cp.Remaining, func(i, j int) bool { return cp.Remaining[i].Start < cp.Remaining[j].Start })
-	bufPtr, savedPtr := getTransferBuf(), getTransferBuf()
-	defer putTransferBuf(bufPtr)
-	defer putTransferBuf(savedPtr)
+	bufPtr, savedPtr := transfer.GetBuffer(), transfer.GetBuffer()
+	defer transfer.PutBuffer(bufPtr)
+	defer transfer.PutBuffer(savedPtr)
 	buf, saved := *bufPtr, *savedPtr
 	verify := func(start, end int64) error {
 		if start == end {
@@ -317,9 +323,21 @@ func (r *rangedRun) replaceSlow() {
 
 func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 	e := r.job.engine
-	defer r.alive.Add(-1)
-	bufPtr := getTransferBuf()
-	defer putTransferBuf(bufPtr)
+	retired := false
+	retire := func() int32 {
+		if retired {
+			return r.alive.Load()
+		}
+		retired = true
+		return r.alive.Add(-1)
+	}
+	defer func() {
+		if !retired {
+			r.alive.Add(-1)
+		}
+	}()
+	bufPtr := transfer.GetBuffer()
+	defer transfer.PutBuffer(bufPtr)
 	buf := *bufPtr
 	failures := 0
 	for ctx.Err() == nil {
@@ -339,8 +357,8 @@ func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 		if errors.Is(err, errSlow) {
 			continue
 		}
-		var aerr *attemptError
-		if !errors.As(err, &aerr) || !aerr.retryable {
+		var aerr *transfer.AttemptError
+		if !errors.As(err, &aerr) || !aerr.Retryable {
 			fail(err)
 			return
 		}
@@ -349,16 +367,16 @@ func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 		}
 		failures++
 		if failures >= e.cfg.MaxAttempts {
-			// A server capping connections per client rejects the extra ones
-			// indefinitely; that connection retires and the others take its
-			// range. Only the last one standing fails the download.
-			if r.alive.Load() > 1 {
+			// Atomically decrement alive BEFORE deciding whether to retire:
+			// prevents two simultaneous retiring workers from both seeing >1
+			// and swallowing the underlying error.
+			if retire() > 0 {
 				return
 			}
 			fail(err)
 			return
 		}
-		if err := sleepBeforeRetry(ctx, failures-1, aerr.retryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
+		if err := transfer.SleepBeforeRetry(ctx, failures-1, aerr.RetryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
 			return
 		}
 	}
@@ -374,9 +392,9 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 
 	reqCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	stall := newStallTimer(e.cfg.StallTimeout, func() { cancel(ErrStalled) })
+	stall := transfer.NewStallTimer(e.cfg.StallTimeout, func() { cancel(ErrStalled) })
 	defer stall.Stop()
-	reqCtx = stall.trace(reqCtx)
+	reqCtx = stall.Trace(reqCtx)
 	abort := func() { cancel(errSlow) }
 	seg.abort.Store(&abort)
 	defer seg.abort.Store(nil)
@@ -391,14 +409,14 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		case errors.Is(cause, errSlow):
 			return errSlow
 		case errors.Is(cause, ErrStalled):
-			return retryable(fmt.Errorf("range %d-%d: %w", start, end-1, ErrStalled))
+			return transfer.Retryable(fmt.Errorf("range %d-%d: %w", start, end-1, ErrStalled))
 		}
-		return retryable(fmt.Errorf("range %d-%d: %w", start, end-1, err))
+		return transfer.Retryable(fmt.Errorf("range %d-%d: %w", start, end-1, err))
 	}
 
 	req, err := e.newRequest(reqCtx, r.job.url)
 	if err != nil {
-		return false, fatal(err)
+		return false, transfer.Fatal(err)
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end-1))
 	ifRange := r.info.etag
@@ -411,21 +429,27 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 	resp, err := r.job.segments.Do(req)
 	if err != nil {
 		if strings.Contains(err.Error(), "no application protocol") {
-			return false, fatal(errNeedsHTTP2)
+			return false, transfer.Fatal(errNeedsHTTP2)
 		}
 		return false, interrupted(logging.HTTPError(err))
 	}
 	defer resp.Body.Close()
-	if aerr := r.validate(req, resp, start, end, ifRange); aerr != nil {
+	if aerr := r.validate(resp, start, end, ifRange); aerr != nil {
 		return false, aerr
 	}
 
 	hasLimiters := len(e.cfg.Limiters) > 0
+	limitedNow := hasLimiters && e.limited()
+	var sinceCheck int64
 	bufLen := int64(len(buf))
 	sawEOF := false
 	for {
+		if hasLimiters && !limitedNow && sinceCheck >= bufLen {
+			limitedNow = e.limited()
+			sinceCheck = 0
+		}
 		limit := bufLen
-		if hasLimiters {
+		if limitedNow {
 			limit = e.limit(limit)
 		}
 		cursor, n := seg.window(limit)
@@ -444,21 +468,24 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		m, readErr := resp.Body.Read(buf[:n])
 		if m > 0 {
 			stall.Pause() // neither a rate limit nor a slow disk is a stall
-			if hasLimiters {
+			if limitedNow {
 				if err := e.wait(ctx, m); err != nil {
 					return progressed, interrupted(err)
 				}
+				limitedNow = e.limited()
+			} else if hasLimiters {
+				sinceCheck += int64(m)
 			}
 			if saved == nil {
 				if _, err := r.file.WriteAt(buf[:m], cursor); err != nil {
-					return progressed, fatal(fmt.Errorf("write partial file: %w", err))
+					return progressed, transfer.Fatal(fmt.Errorf("write partial file: %w", err))
 				}
 			} else {
 				if _, err := r.file.ReadAt(saved[:m], cursor); err != nil {
-					return progressed, fatal(fmt.Errorf("read partial file: %w", err))
+					return progressed, transfer.Fatal(fmt.Errorf("read partial file: %w", err))
 				}
 				if !bytes.Equal(buf[:m], saved[:m]) {
-					return progressed, fatal(ErrSourceChanged)
+					return progressed, transfer.Fatal(ErrSourceChanged)
 				}
 			}
 			stall.Resume()
@@ -483,15 +510,15 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 }
 
 // validate checks a range response against the probed representation.
-func (r *rangedRun) validate(req *http.Request, resp *http.Response, start, end int64, ifRange string) *attemptError {
-	if err := identityEncoding(resp); err != nil {
-		return fatal(err)
+func (r *rangedRun) validate(resp *http.Response, start, end int64, ifRange string) *transfer.AttemptError {
+	if err := transfer.IdentityEncoding(resp); err != nil {
+		return transfer.Fatal(err)
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 	case http.StatusOK:
 		if r.changed(resp) || (ifRange != "" && ifRange == r.info.lastModified && resp.Header.Get("Last-Modified") == "") {
-			return fatal(ErrSourceChanged)
+			return transfer.Fatal(ErrSourceChanged)
 		}
 		// Some servers return 200 for a range covering the entire file.
 		if start == 0 && end == r.info.size && resp.ContentLength == r.info.size && resp.Header.Get("Content-Range") == "" {
@@ -501,23 +528,23 @@ func (r *rangedRun) validate(req *http.Request, resp *http.Response, start, end 
 			// Same representation, yet a full body: the server does not honour
 			// date validators in If-Range.
 			r.noIfRange.Store(true)
-			return retryable(errors.New("server ignored If-Range with a date; retrying without it"))
+			return transfer.Retryable(errors.New("server ignored If-Range with a date; retrying without it"))
 		}
-		return fatal(ErrRangeUnsupported)
+		return transfer.Fatal(ErrRangeUnsupported)
 	case http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
-		return fatal(ErrSourceChanged)
+		return transfer.Fatal(ErrSourceChanged)
 	default:
-		return statusError(fmt.Sprintf("range %d-%d", start, end-1), resp)
+		return transfer.StatusError(fmt.Sprintf("range %d-%d", start, end-1), resp)
 	}
 	if r.changed(resp) {
-		return fatal(ErrSourceChanged)
+		return transfer.Fatal(ErrSourceChanged)
 	}
 	gotStart, gotEnd, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
 	if !ok || gotStart != start || gotEnd != end-1 || total != r.info.size {
-		return fatal(fmt.Errorf("%w: unexpected Content-Range for bytes %d-%d", ErrSourceChanged, start, end-1))
+		return transfer.Fatal(fmt.Errorf("%w: unexpected Content-Range for bytes %d-%d", ErrSourceChanged, start, end-1))
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != end-start {
-		return fatal(fmt.Errorf("range %d-%d has Content-Length %d", start, end-1, resp.ContentLength))
+		return transfer.Fatal(fmt.Errorf("range %d-%d has Content-Length %d", start, end-1, resp.ContentLength))
 	}
 	return nil
 }

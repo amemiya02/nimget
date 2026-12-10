@@ -18,8 +18,10 @@ var ErrLocked = errors.New("file is locked")
 // without blocking. It returns ErrLocked if another holder exists. The returned
 // release function unlocks the file and removes it on a best-effort basis.
 func Acquire(path string) (release func() error, err error) {
-	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	const maxAttempts = 64
+	var lastErr error
+	for range maxAttempts {
+		f, err := openLockFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("open lock file: %w", err)
 		}
@@ -32,10 +34,15 @@ func Acquire(path string) (release func() error, err error) {
 		// locks a fresh file at path. Only keep the lock if path still names
 		// the file we locked; otherwise retry.
 		fi, ferr := f.Stat()
-		pi, perr := os.Stat(path)
+		pi, perr := os.Lstat(path)
 		if ferr == nil && perr == nil && os.SameFile(fi, pi) {
 			return func() error { return unlockAndRemove(f, path) }, nil
 		}
+		lastErr = errors.Join(ferr, perr)
 		_ = f.Close()
 	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("acquire lock file %s: %w", path, lastErr)
+	}
+	return nil, ErrLocked
 }

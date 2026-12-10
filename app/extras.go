@@ -11,6 +11,7 @@ import (
 	"github.com/amemiya02/nimget/internal/batch"
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/magnet"
+	"github.com/amemiya02/nimget/internal/manager"
 	"github.com/amemiya02/nimget/internal/power"
 	"github.com/amemiya02/nimget/internal/queuefile"
 	"github.com/amemiya02/nimget/internal/remux"
@@ -27,12 +28,11 @@ func init() {
 
 // CanConvert reports whether ffmpeg is available for ConvertToMP4.
 func (d *Desktop) CanConvert() bool {
-	m, err := d.manager()
-	if err != nil {
-		return false
-	}
-	_, err = remux.Find(m.Settings().Desktop.FFmpeg)
-	return err == nil
+	ok, err := withManager(d, func(m *manager.Manager) (bool, error) {
+		_, err := remux.Find(m.Settings().Desktop.FFmpeg)
+		return err == nil, nil
+	})
+	return err == nil && ok
 }
 
 // ConvertToMP4 remuxes a completed MPEG-TS download into an MP4 next to it,
@@ -76,26 +76,24 @@ func (d *Desktop) BackupQueue() (string, error) {
 }
 
 func (d *Desktop) exportQueue(filename string, encode func([]download.Item) ([]byte, error)) (string, error) {
-	m, err := d.manager()
-	if err != nil {
-		return "", err
-	}
-	path, err := d.app.Dialog.SaveFile().SetFilename(filename).CanCreateDirectories(true).PromptForSingleSelection()
-	if err != nil || path == "" {
-		return "", err
-	}
-	items, err := m.List(context.Background())
-	if err != nil {
-		return "", err
-	}
-	data, err := encode(items)
-	if err != nil {
-		return "", err
-	}
-	if err := queuefile.Write(path, data); err != nil {
-		return "", err
-	}
-	return path, nil
+	return withManager(d, func(m *manager.Manager) (string, error) {
+		path, err := d.app.Dialog.SaveFile().SetFilename(filename).CanCreateDirectories(true).PromptForSingleSelection()
+		if err != nil || path == "" {
+			return "", err
+		}
+		items, err := m.List(context.Background())
+		if err != nil {
+			return "", err
+		}
+		data, err := encode(items)
+		if err != nil {
+			return "", err
+		}
+		if err := queuefile.Write(path, data); err != nil {
+			return "", err
+		}
+		return path, nil
+	})
 }
 
 // ImportResult reports an import.
@@ -109,32 +107,30 @@ type ImportResult struct {
 // ImportQueue queues the downloads in an exported file or a list of URLs the
 // user picks.
 func (d *Desktop) ImportQueue() (ImportResult, error) {
-	m, err := d.manager()
-	if err != nil {
-		return ImportResult{}, err
-	}
-	d.legacyQueueImport.Store(nil)
-	path, err := d.app.Dialog.OpenFile().CanChooseFiles(true).PromptForSingleSelection()
-	if err != nil || path == "" {
-		return ImportResult{}, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ImportResult{Problem: "unreadable"}, nil
-	}
-	reqs, err := queuefile.Import(data)
-	if errors.Is(err, queuefile.ErrLegacyURLs) {
-		pending := &pendingQueueImport{id: rand.Text(), data: data}
-		d.legacyQueueImport.Store(pending)
-		return ImportResult{LegacyID: pending.id}, nil
-	}
-	if errors.Is(err, queuefile.ErrSummary) {
-		return ImportResult{Problem: "summary"}, nil
-	}
-	if err != nil {
-		return ImportResult{Problem: "invalid"}, nil
-	}
-	return addImported(context.Background(), reqs, m.Add), nil
+	return withManager(d, func(m *manager.Manager) (ImportResult, error) {
+		d.legacyQueueImport.Store(nil)
+		path, err := d.app.Dialog.OpenFile().CanChooseFiles(true).PromptForSingleSelection()
+		if err != nil || path == "" {
+			return ImportResult{}, err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return ImportResult{Problem: "unreadable"}, nil
+		}
+		reqs, err := queuefile.Import(data)
+		if errors.Is(err, queuefile.ErrLegacyURLs) {
+			pending := &pendingQueueImport{id: rand.Text(), data: data}
+			d.legacyQueueImport.Store(pending)
+			return ImportResult{LegacyID: pending.id}, nil
+		}
+		if errors.Is(err, queuefile.ErrSummary) {
+			return ImportResult{Problem: "summary"}, nil
+		}
+		if err != nil {
+			return ImportResult{Problem: "invalid"}, nil
+		}
+		return addImported(context.Background(), reqs, m.Add), nil
+	})
 }
 
 type pendingQueueImport struct {
@@ -151,15 +147,13 @@ func (d *Desktop) FinishLegacyImport(id string, confirm bool) (ImportResult, err
 	if !confirm {
 		return ImportResult{}, nil
 	}
-	m, err := d.manager()
-	if err != nil {
-		return ImportResult{}, err
-	}
-	reqs, err := queuefile.ImportLegacyURLs(pending.data)
-	if err != nil {
-		return ImportResult{Problem: "invalid"}, nil
-	}
-	return addImported(context.Background(), reqs, m.Add), nil
+	return withManager(d, func(m *manager.Manager) (ImportResult, error) {
+		reqs, err := queuefile.ImportLegacyURLs(pending.data)
+		if err != nil {
+			return ImportResult{Problem: "invalid"}, nil
+		}
+		return addImported(context.Background(), reqs, m.Add), nil
+	})
 }
 
 func addImported(ctx context.Context, reqs []download.Request, add func(context.Context, download.Request) (download.Item, error)) ImportResult {
@@ -203,11 +197,13 @@ func (d *Desktop) WhenDone() string {
 // cancelled meanwhile.
 func (d *Desktop) PerformWhenDone(action string) error {
 	// Downloads may have been added during the countdown.
-	items, err := d.List()
+	pending, err := withManager(d, func(m *manager.Manager) (bool, error) {
+		return m.HasPending(context.Background())
+	})
 	if err != nil {
 		return err
 	}
-	if !drained(items) {
+	if pending {
 		return errors.New("downloads were added during the countdown; the action stays pending")
 	}
 	if action == "" || !d.whenDone.CompareAndSwap(action, "") {
@@ -242,8 +238,8 @@ func (d *Desktop) afterStop(item download.Item) {
 	if action == "" {
 		return
 	}
-	items, err := d.mgr.List(context.Background())
-	if err != nil || !drained(items) {
+	pending, err := d.mgr.HasPending(context.Background())
+	if err != nil || pending {
 		return
 	}
 	d.show()

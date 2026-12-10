@@ -34,7 +34,18 @@ func Parse(command string) (Request, error) {
 		return Request{}, errors.New("not a curl command")
 	}
 	req := Request{Headers: map[string]string{}}
-	set := func(name, value string) { req.Headers[http.CanonicalHeaderKey(name)] = value }
+	set := func(name, value string) error {
+		if strings.ContainsAny(name, "\r\n\x00") || strings.ContainsAny(value, "\r\n\x00") {
+			return fmt.Errorf("invalid header %q", name)
+		}
+		key := http.CanonicalHeaderKey(name)
+		if key == "Cookie" && req.Headers[key] != "" && value != "" {
+			req.Headers[key] += "; " + value
+			return nil
+		}
+		req.Headers[key] = value
+		return nil
+	}
 	for i := 1; i < len(args); i++ {
 		arg := args[i]
 		value := func() (string, error) {
@@ -45,59 +56,48 @@ func Parse(command string) (Request, error) {
 			return args[i], nil
 		}
 		switch arg {
-		case "-H", "--header":
+		case "-H", "--header", "-b", "--cookie", "-A", "--user-agent", "-e", "--referer", "-u", "--user", "-X", "--request", "--url":
 			v, err := value()
 			if err != nil {
 				return Request{}, err
 			}
-			name, val, ok := strings.Cut(v, ":")
-			if !ok || strings.TrimSpace(name) == "" {
-				return Request{}, fmt.Errorf("invalid header %q", v)
-			}
-			set(strings.TrimSpace(name), strings.TrimSpace(val))
-		case "-b", "--cookie":
-			v, err := value()
-			if err != nil {
-				return Request{}, err
-			}
-			set("Cookie", v)
-		case "-A", "--user-agent":
-			v, err := value()
-			if err != nil {
-				return Request{}, err
-			}
-			set("User-Agent", v)
-		case "-e", "--referer":
-			v, err := value()
-			if err != nil {
-				return Request{}, err
-			}
-			set("Referer", v)
-		case "-u", "--user":
-			v, err := value()
-			if err != nil {
-				return Request{}, err
-			}
-			user, pass, _ := strings.Cut(v, ":")
-			r := http.Request{Header: http.Header{}}
-			r.SetBasicAuth(user, pass)
-			set("Authorization", r.Header.Get("Authorization"))
-		case "-X", "--request":
-			v, err := value()
-			if err != nil {
-				return Request{}, err
-			}
-			if !strings.EqualFold(v, "GET") {
-				return Request{}, fmt.Errorf("only GET requests can be downloaded, got %s", v)
+			switch arg {
+			case "-H", "--header":
+				name, val, ok := strings.Cut(v, ":")
+				if !ok || strings.TrimSpace(name) == "" {
+					return Request{}, fmt.Errorf("invalid header %q", v)
+				}
+				if err := set(strings.TrimSpace(name), strings.TrimSpace(val)); err != nil {
+					return Request{}, err
+				}
+			case "-b", "--cookie":
+				if err := set("Cookie", v); err != nil {
+					return Request{}, err
+				}
+			case "-A", "--user-agent":
+				if err := set("User-Agent", v); err != nil {
+					return Request{}, err
+				}
+			case "-e", "--referer":
+				if err := set("Referer", v); err != nil {
+					return Request{}, err
+				}
+			case "-u", "--user":
+				user, pass, _ := strings.Cut(v, ":")
+				r := http.Request{Header: http.Header{}}
+				r.SetBasicAuth(user, pass)
+				if err := set("Authorization", r.Header.Get("Authorization")); err != nil {
+					return Request{}, err
+				}
+			case "-X", "--request":
+				if !strings.EqualFold(v, "GET") {
+					return Request{}, fmt.Errorf("only GET requests can be downloaded, got %s", v)
+				}
+			case "--url":
+				req.URL = v
 			}
 		case "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "--json":
 			return Request{}, errors.New("requests with a body cannot be downloaded")
-		case "--url":
-			v, err := value()
-			if err != nil {
-				return Request{}, err
-			}
-			req.URL = v
 		case "--compressed", "-L", "--location", "-k", "--insecure", "-s", "--silent", "-i", "--include", "-g", "--globoff", "--http1.1", "--http2", "--http2-prior-knowledge", "--http3":
 			// Transfer options the engine decides for itself.
 		default:
@@ -121,11 +121,35 @@ func Parse(command string) (Request, error) {
 	return req, nil
 }
 
+// looksLikeCmd detects Windows cmd.exe quoting (^", ^\n, ^\r\n) outside
+// POSIX single quotes so POSIX commands containing literal ^" inside '...' are
+// not misrouted to splitCmd.
+func looksLikeCmd(s string) bool {
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' {
+			inSingle = !inSingle
+			continue
+		}
+		if inSingle {
+			continue
+		}
+		if c == '^' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '"' || next == '\n' || (next == '\r' && i+2 < len(s) && s[i+2] == '\n') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // split tokenizes a command line: POSIX single quotes, double quotes, $'...'
 // strings, and backslash-newline continuations, or the cmd.exe form of
 // Chrome's "Copy as cURL (cmd)".
 func split(s string) ([]string, error) {
-	if strings.Contains(s, "^\"") || strings.Contains(s, "^\n") {
+	if looksLikeCmd(s) {
 		return splitCmd(s)
 	}
 	var args []string
@@ -174,10 +198,16 @@ func split(s string) ([]string, error) {
 			inArg = true
 			i++
 			for ; i < len(s) && s[i] != '"'; i++ {
-				if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("\"\\$`\n", s[i+1]) >= 0 {
-					i++
-					if s[i] == '\n' {
+				if s[i] == '\\' && i+1 < len(s) {
+					if s[i+1] == '\r' && i+2 < len(s) && s[i+2] == '\n' {
+						i += 2
 						continue
+					}
+					if strings.IndexByte("\"\\$`\n", s[i+1]) >= 0 {
+						i++
+						if s[i] == '\n' {
+							continue
+						}
 					}
 				}
 				cur.WriteByte(s[i])
@@ -205,6 +235,7 @@ func splitCmd(s string) ([]string, error) {
 		c := s[i]
 		if c == '\\' && i+2 < len(s) && s[i+1] == '^' && s[i+2] == '"' {
 			cur.WriteByte('"')
+			inArg = true
 			i += 2
 			continue
 		}
@@ -277,14 +308,23 @@ func ansiC(s string) (int, string, error) {
 					i++
 					v = v<<4 | hexVal(s[i])
 				}
-				b.WriteByte(v)
+				if n == 0 {
+					b.WriteString(`\x`)
+				} else {
+					b.WriteByte(v)
+				}
 			case 'u':
 				var r rune
-				for n := 0; n < 4 && i+1 < len(s) && isHex(s[i+1]); n++ {
+				n := 0
+				for ; n < 4 && i+1 < len(s) && isHex(s[i+1]); n++ {
 					i++
 					r = r<<4 | rune(hexVal(s[i]))
 				}
-				b.WriteRune(r)
+				if n == 0 {
+					b.WriteString(`\u`)
+				} else {
+					b.WriteRune(r)
+				}
 			default:
 				b.WriteByte(e) // \\, \', \"
 			}

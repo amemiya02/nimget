@@ -1,9 +1,12 @@
-package engine
+// Package transfer provides shared HTTP retry, stall-timeout, buffer pooling,
+// and atomic file-placement primitives used across download engines.
+package transfer
 
 import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
@@ -11,22 +14,28 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/amemiya02/nimget/internal/httporigin"
 )
 
-// attemptError classifies one failed request.
-type attemptError struct {
-	err        error
-	retryable  bool
-	retryAfter string
+// MaxRetryAfter bounds how long a server's Retry-After can park a request.
+const MaxRetryAfter = 5 * time.Minute
+
+// AttemptError classifies one failed HTTP attempt.
+type AttemptError struct {
+	Err        error
+	Retryable  bool
+	RetryAfter string
 }
 
-func (e *attemptError) Error() string { return e.err.Error() }
-func (e *attemptError) Unwrap() error { return e.err }
+func (e *AttemptError) Error() string { return e.Err.Error() }
+func (e *AttemptError) Unwrap() error { return e.Err }
 
-func fatal(err error) *attemptError     { return &attemptError{err: err} }
-func retryable(err error) *attemptError { return &attemptError{err: err, retryable: true} }
+func Fatal(err error) *AttemptError     { return &AttemptError{Err: err} }
+func Retryable(err error) *AttemptError { return &AttemptError{Err: err, Retryable: true} }
 
-func retryableStatus(code int) bool {
+// RetryableStatus reports whether an HTTP status code warrants a retry.
+func RetryableStatus(code int) bool {
 	switch code {
 	case http.StatusRequestTimeout,
 		http.StatusTooManyRequests,
@@ -40,21 +49,31 @@ func retryableStatus(code int) bool {
 	}
 }
 
-// maxRetryAfter bounds how long a server's Retry-After can park a request.
-const maxRetryAfter = 5 * time.Minute
+// StatusError turns an unexpected HTTP response into a classified AttemptError.
+func StatusError(what string, resp *http.Response) *AttemptError {
+	msg := fmt.Sprintf("%s: HTTP %d", what, resp.StatusCode)
+	if reason := http.StatusText(resp.StatusCode); reason != "" {
+		msg += " " + reason
+	}
+	return &AttemptError{
+		Err:        &httporigin.StatusError{Code: resp.StatusCode, Diagnostic: msg},
+		Retryable:  RetryableStatus(resp.StatusCode),
+		RetryAfter: resp.Header.Get("Retry-After"),
+	}
+}
 
-// sleepBeforeRetry honours Retry-After up to maxRetryAfter, otherwise waits an
+// SleepBeforeRetry honours Retry-After up to MaxRetryAfter, otherwise waits an
 // exponential backoff with full jitter, capped at maxBackoff.
-func sleepBeforeRetry(ctx context.Context, attempt int, retryAfter string, base, maxBackoff time.Duration) error {
-	delay := parseRetryAfter(retryAfter, time.Now())
+func SleepBeforeRetry(ctx context.Context, attempt int, retryAfter string, base, maxBackoff time.Duration) error {
+	delay := ParseRetryAfter(retryAfter, time.Now())
 	if delay >= 0 {
-		delay = min(delay, maxRetryAfter)
+		delay = min(delay, MaxRetryAfter)
 	} else {
 		ceiling := base
 		for i := 0; i < attempt && ceiling < maxBackoff; i++ {
 			ceiling *= 2
 		}
-		delay = fullJitter(min(ceiling, maxBackoff))
+		delay = FullJitter(min(ceiling, maxBackoff))
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -66,7 +85,9 @@ func sleepBeforeRetry(ctx context.Context, attempt int, retryAfter string, base,
 	}
 }
 
-func parseRetryAfter(value string, now time.Time) time.Duration {
+// ParseRetryAfter parses an HTTP Retry-After delta-seconds or HTTP-date value,
+// returning -1 when absent or invalid.
+func ParseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return -1
@@ -87,7 +108,8 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 	return -1
 }
 
-func fullJitter(ceiling time.Duration) time.Duration {
+// FullJitter returns a cryptographically uniform duration in [0, ceiling].
+func FullJitter(ceiling time.Duration) time.Duration {
 	if ceiling <= 0 {
 		return 0
 	}
@@ -98,12 +120,12 @@ func fullJitter(ceiling time.Duration) time.Duration {
 	return time.Duration(binary.LittleEndian.Uint64(b[:]) % uint64(ceiling+1))
 }
 
-// stallTimer fires when a request receives nothing for its timeout. It starts
+// StallTimer fires when a request receives nothing for its timeout. It starts
 // only once the transport hands over a connection, so waiting for a pooled
 // connection slot never counts, and callers pause it around disk writes and
-// rate-limiter waits using lock-free atomics instead of resetting runtime timers
-// on every read.
-type stallTimer struct {
+// rate-limiter waits using lock-free atomics instead of resetting runtime
+// timers on every read.
+type StallTimer struct {
 	timeout time.Duration
 	epoch   time.Time
 	fire    func()
@@ -117,8 +139,8 @@ type stallTimer struct {
 	closed bool
 }
 
-func newStallTimer(timeout time.Duration, fire func()) *stallTimer {
-	s := &stallTimer{
+func NewStallTimer(timeout time.Duration, fire func()) *StallTimer {
+	s := &StallTimer{
 		timeout: timeout,
 		epoch:   time.Now(),
 		fire:    fire,
@@ -127,7 +149,7 @@ func newStallTimer(timeout time.Duration, fire func()) *stallTimer {
 	return s
 }
 
-func (s *stallTimer) arm() {
+func (s *StallTimer) Arm() {
 	s.since.Store(int64(time.Since(s.epoch)))
 	s.mu.Lock()
 	if !s.closed {
@@ -140,7 +162,7 @@ func (s *stallTimer) arm() {
 	s.mu.Unlock()
 }
 
-func (s *stallTimer) onTick() {
+func (s *StallTimer) onTick() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -164,13 +186,13 @@ func (s *stallTimer) onTick() {
 }
 
 // Pause suspends stall accounting while blocked on local I/O or rate limits.
-func (s *stallTimer) Pause() { s.since.Store(-1) }
+func (s *StallTimer) Pause() { s.since.Store(-1) }
 
 // Resume restarts stall accounting from now without touching the timer heap.
-func (s *stallTimer) Resume() { s.since.Store(int64(time.Since(s.epoch))) }
+func (s *StallTimer) Resume() { s.since.Store(int64(time.Since(s.epoch))) }
 
 // Stop permanently cancels the stall timer.
-func (s *stallTimer) Stop() {
+func (s *StallTimer) Stop() {
 	s.since.Store(-1)
 	s.mu.Lock()
 	s.closed = true
@@ -180,9 +202,9 @@ func (s *stallTimer) Stop() {
 	s.mu.Unlock()
 }
 
-// trace arms the timer when the request gets its connection.
-func (s *stallTimer) trace(ctx context.Context) context.Context {
+// Trace arms the timer when the request gets its connection.
+func (s *StallTimer) Trace(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { s.arm() },
+		GotConn: func(httptrace.GotConnInfo) { s.Arm() },
 	})
 }

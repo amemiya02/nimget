@@ -12,6 +12,8 @@ import (
 	"hash"
 	"io"
 	"strings"
+
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 // ErrChecksumMismatch reports a completed file whose digest differs from the
@@ -50,18 +52,25 @@ func parseChecksum(value string) (*checksum, error) {
 	return &checksum{algo: algo, want: want, new: newHash}, nil
 }
 
+func (c *checksum) check(got []byte) error {
+	if c == nil {
+		return nil
+	}
+	if subtle.ConstantTimeCompare(got, c.want) != 1 {
+		return fmt.Errorf("%w: %s got %x, want %x", ErrChecksumMismatch, c.algo, got, c.want)
+	}
+	return nil
+}
+
 func (c *checksum) verify(data io.Reader) error {
 	if c == nil {
 		return nil
 	}
 	h := c.new()
-	bufPtr := getTransferBuf()
-	defer putTransferBuf(bufPtr)
+	bufPtr := transfer.GetBuffer()
+	defer transfer.PutBuffer(bufPtr)
 	if _, err := io.CopyBuffer(h, data, *bufPtr); err != nil {
 		return fmt.Errorf("calculate %s: %w", c.algo, err)
 	}
-	if got := h.Sum(nil); subtle.ConstantTimeCompare(got, c.want) != 1 {
-		return fmt.Errorf("%w: %s got %x, want %x", ErrChecksumMismatch, c.algo, got, c.want)
-	}
-	return nil
+	return c.check(h.Sum(nil))
 }

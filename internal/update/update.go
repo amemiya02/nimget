@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/amemiya02/nimget/internal/download"
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 const ReleasesURL = "https://api.github.com/repos/amemiya02/nimget/releases?per_page=20"
@@ -223,19 +224,7 @@ func SaveState(path string, s State) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".update-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return transfer.WriteFileAtomic(path, data, ".update-*.tmp", false)
 }
 
 // Due reports whether a check is due at now.

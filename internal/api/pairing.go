@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/amemiya02/nimget/internal/pairing"
 )
@@ -53,10 +52,7 @@ func (h *Handler) guardExtension(next http.Handler) http.Handler {
 }
 
 func extensionCredential(r *http.Request) string {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return ""
-	}
+	token, _ := bearerToken(r)
 	return token
 }
 

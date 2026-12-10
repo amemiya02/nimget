@@ -60,28 +60,43 @@ func announce(ctx context.Context, client *torrent.Client, tor *torrent.Torrent,
 		if err == nil && ctx.Err() == nil {
 			req.Event = tracker.None
 			next = max(30*time.Second, time.Duration(reply.Interval)*time.Second)
-			peers := make([]torrent.PeerInfo, 0, min(len(reply.Peers), 200))
-			for _, peer := range reply.Peers {
-				addr := validPeerAddress(peer.IP, peer.Port)
-				if addr == nil {
-					continue
-				}
-				p := torrent.PeerInfo{Addr: addr, Source: torrent.PeerSourceTracker}
-				copy(p.Id[:], peer.ID)
-				peers = append(peers, p)
-				if len(peers) == cap(peers) {
-					break
-				}
-			}
-			tor.AddPeers(peers)
+			addDiscoveredPeers(tor, torrent.PeerSourceTracker, len(reply.Peers), func(i int) (net.IP, int, []byte) {
+				p := reply.Peers[i]
+				return p.IP, p.Port, p.ID
+			})
 		}
-		timer := time.NewTimer(next)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !sleepContext(ctx, next) {
 			return
-		case <-timer.C:
 		}
+	}
+}
+
+func addDiscoveredPeers(tor *torrent.Torrent, source torrent.PeerSource, count int, peerAt func(int) (net.IP, int, []byte)) {
+	peers := make([]torrent.PeerInfo, 0, min(count, 200))
+	for i := range count {
+		ip, port, id := peerAt(i)
+		addr := validPeerAddress(ip, port)
+		if addr == nil {
+			continue
+		}
+		p := torrent.PeerInfo{Addr: addr, Source: source}
+		copy(p.Id[:], id)
+		peers = append(peers, p)
+		if len(peers) == cap(peers) {
+			break
+		}
+	}
+	tor.AddPeers(peers)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -476,10 +477,14 @@ func parseSpeed(value string) (int64, error) {
 		}
 	}
 	n, err := strconv.ParseFloat(value, 64)
-	if err != nil || n < 0 {
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
 		return 0, fmt.Errorf("invalid speed %q; use for example 500K or 2M", value)
 	}
-	return int64(n * float64(int64(1)<<shift)), nil
+	scaled := n * float64(int64(1)<<shift)
+	if math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) {
+		return 0, fmt.Errorf("speed %q is too large", value)
+	}
+	return int64(scaled), nil
 }
 
 func newListCommand(cfg *cliConfig) *cobra.Command {

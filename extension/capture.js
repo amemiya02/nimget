@@ -1,5 +1,5 @@
 import { captureHandoffPrefix, captureResultKey, readCaptureSettings } from "./capture-settings.js";
-import { deliverHandoff, supportsHandoff, updateHandoffBadge } from "./handoff.js";
+import { deliverHandoff, recordHandoffResult, supportsHandoff } from "./handoff.js";
 import { ensurePaired, pairedCredential, readCredential } from "./pairing.js";
 import { readWebsiteSession } from "./website-session.js";
 import { wakeDesktop } from "./wake.js";
@@ -37,12 +37,14 @@ void (async () => {
 })().catch(() => {});
 
 export function excluded(item, settings) {
-  const links = [item.url, item.finalUrl, item.referrer].filter(supportsHandoff).map((link) => new URL(link));
-  if (links.some(({ hostname }) => {
+  const downloadLinks = [item.url, item.finalUrl].filter(supportsHandoff).map((link) => new URL(link));
+  const allLinks = [...downloadLinks, ...[item.referrer].filter(supportsHandoff).map((link) => new URL(link))];
+  if (allLinks.some(({ hostname }) => {
     const host = hostname.replace(/\.$/, "");
     return settings.sites.some((site) => host === site || host.endsWith("." + site));
   })) return true;
-  const names = [item.filename, ...links.slice(0, 2).map(({ pathname }) => pathname)].filter(Boolean);
+  // Check only the filename and download URLs for file types, never the referrer page path.
+  const names = [item.filename, ...downloadLinks.map(({ pathname }) => pathname)].filter(Boolean);
   return names.some((name) => {
     let candidate = name;
     try { candidate = decodeURIComponent(name); } catch { /* Use the browser's filename as presented. */ }
@@ -159,7 +161,6 @@ if (chrome.downloads && !chrome.downloads.onDeterminingFilename.hasListener(down
   chrome.downloads.onDeterminingFilename.addListener(downloadNamed);
 }
 
-async function showResult(result, badge = "!") {
-  await chrome.storage.local.set({ [captureResultKey]: result });
-  await updateHandoffBadge(result, badge);
+function showResult(result, badge = "!") {
+  return recordHandoffResult(captureResultKey, result, badge);
 }

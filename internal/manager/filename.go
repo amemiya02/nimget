@@ -52,15 +52,10 @@ func sanitizeFilename(name string) string {
 		}
 		return r
 	}, name)
-	name = strings.TrimSpace(name)
-	name = strings.TrimLeft(name, ".") // no hidden files, no "..", no "."
-	name = strings.TrimRight(name, ". ")
+	trimDotOrSpace := func(r rune) bool { return r == '.' || unicode.IsSpace(r) }
+	name = strings.TrimFunc(name, trimDotOrSpace) // no hidden files, no "..", no leading/trailing dots or spaces
 	if name == "" {
 		return ""
-	}
-	stem, _, _ := strings.Cut(name, ".")
-	if reservedWindowsName(strings.TrimSpace(stem)) {
-		name = "_" + name
 	}
 	if len(name) > maxNameBytes {
 		ext := filepath.Ext(name)
@@ -72,7 +67,15 @@ func sanitizeFilename(name string) string {
 		for !utf8.ValidString(stem) { // never split a multi-byte rune
 			stem = stem[:len(stem)-1]
 		}
-		name = strings.TrimRight(stem, ". ") + ext
+		name = strings.TrimRightFunc(stem, trimDotOrSpace) + ext
+	}
+	name = strings.TrimFunc(name, trimDotOrSpace)
+	if name == "" {
+		return ""
+	}
+	stem, _, _ := strings.Cut(name, ".")
+	if reservedWindowsName(strings.TrimSpace(stem)) {
+		name = "_" + name
 	}
 	return name
 }
@@ -111,50 +114,8 @@ func category(name string) string {
 	return ""
 }
 
-// helperSuffixes name the files the engine keeps beside a destination.
-var helperSuffixes = []string{".part", ".part.meta", ".lock"}
-
-func helperPaths(dest string) []string {
-	paths := make([]string, len(helperSuffixes))
-	for i, suffix := range helperSuffixes {
-		paths[i] = dest + suffix
-	}
-	return paths
-}
-
-// clashes reports whether two destinations would share a file: the same
-// path, or one's helper file being the other.
-func clashes(a, b string) bool {
-	if samePath(a, b) {
-		return true
-	}
-	for _, suffix := range helperSuffixes {
-		if samePath(a+suffix, b) || samePath(a, b+suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// A reservation owns its entire path. A second task cannot reserve an
-// ancestor or descendant, even when one save directory uses a symlink alias.
-func reservationsClash(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	overlaps := func(a, b string) bool {
-		return clashes(a, b) || within(a, b) || within(b, a)
-	}
-	return overlaps(a, b) || overlaps(reservationPath(a), reservationPath(b))
-}
-
-func reservationPath(path string) string {
-	parent, err := resolveExisting(filepath.Dir(path))
-	if err != nil {
-		return path
-	}
-	return filepath.Join(parent, filepath.Base(path))
-}
+// helperSuffixes name the sidecar files and work dirs kept beside a destination.
+var helperSuffixes = []string{".part", ".part.meta", ".lock", ".hls"}
 
 // freeName returns dir/name, or "name (N).ext" when that path is taken by a
 // file, partial state, or another queued download. The caller holds the

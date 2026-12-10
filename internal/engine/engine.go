@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -22,12 +22,12 @@ import (
 	"time"
 
 	"github.com/amemiya02/nimget/internal/download"
-	"github.com/amemiya02/nimget/internal/filelock"
 	"github.com/amemiya02/nimget/internal/hls"
 	"github.com/amemiya02/nimget/internal/httporigin"
 	"github.com/amemiya02/nimget/internal/logging"
 	"github.com/amemiya02/nimget/internal/partialfile"
 	"github.com/amemiya02/nimget/internal/quarantine"
+	"github.com/amemiya02/nimget/internal/transfer"
 	"golang.org/x/time/rate"
 )
 
@@ -42,23 +42,8 @@ var (
 
 const (
 	maxConnections = 32
-	bufferSize     = 256 << 10
+	bufferSize     = transfer.BufferSize
 )
-
-var transferBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, bufferSize)
-		return &buf
-	},
-}
-
-func getTransferBuf() *[]byte {
-	return transferBufPool.Get().(*[]byte)
-}
-
-func putTransferBuf(buf *[]byte) {
-	transferBufPool.Put(buf)
-}
 
 type Config struct {
 	// Connections per download: default 8, at most 32.
@@ -100,10 +85,9 @@ type Config struct {
 	SegmentClient *http.Client
 }
 
-type Progress struct {
-	Completed int64
-	Total     int64 // -1 when unknown
-}
+type Progress = download.Progress
+
+var engineOwnedHeaders = []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"}
 
 type Engine struct {
 	cfg Config
@@ -161,6 +145,13 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.Headers == nil {
 		cfg.Headers = make(http.Header)
 	}
+	for _, name := range engineOwnedHeaders {
+		cfg.Headers.Del(name)
+	}
+	cfg.Headers.Set("Accept-Encoding", "identity")
+	if cfg.Headers.Get("User-Agent") == "" {
+		cfg.Headers.Set("User-Agent", cfg.UserAgent)
+	}
 	if cfg.ProbeClient == nil {
 		cfg.ProbeClient = newProbeClient(cfg.Proxy)
 	}
@@ -216,10 +207,7 @@ func (e *Engine) Download(ctx context.Context, rawURL, dest string, onProgress f
 }
 
 func (e *Engine) downloadFile(ctx context.Context, rawURL, dest string, onProgress func(Progress)) error {
-	release, err := filelock.Acquire(dest + ".lock")
-	if errors.Is(err, filelock.ErrLocked) {
-		return ErrLocked
-	}
+	release, err := transfer.AcquireLock(dest, ErrLocked)
 	if err != nil {
 		return err
 	}
@@ -250,9 +238,10 @@ func (e *Engine) downloadFile(ctx context.Context, rawURL, dest string, onProgre
 		if err != nil {
 			return err
 		}
-		switch err := job.transfer(ctx, info, &stream); {
+		f, inlineDigest, err := job.transfer(ctx, info, &stream)
+		switch {
 		case err == nil:
-			return job.commit()
+			return job.commit(f, inlineDigest)
 		case errors.Is(err, errNeedsHTTP2) && job.segments != e.cfg.ProbeClient:
 			job.segments, job.connections = e.cfg.ProbeClient, 1
 		case e.cfg.ValidateSource && (errors.Is(err, ErrSourceChanged) || errors.Is(err, ErrRangeUnsupported)):
@@ -279,14 +268,14 @@ type job struct {
 	connections int
 }
 
-func (j *job) transfer(ctx context.Context, info probeInfo, stream *singleStream) error {
+func (j *job) transfer(ctx context.Context, info probeInfo, stream *singleStream) (*os.File, []byte, error) {
 	defer stream.close()
 	if isDASHManifest(info.contentType, info.finalURL) {
-		return fmt.Errorf("%w: DASH manifests are unsupported. %s", download.ErrUnsupportedMedia, supportedMediaSource)
+		return nil, nil, fmt.Errorf("%w: DASH manifests are unsupported. %s", download.ErrUnsupportedMedia, supportedMediaSource)
 	}
 	// The final URL catches a redirect to an .m3u8 served as a generic type.
 	if hls.Detect(info.contentType, info.finalURL, nil) {
-		return errPlaylist // handled after the lock is released
+		return nil, nil, errPlaylist // handled after the lock is released
 	}
 	if j.engine.cfg.ValidateSource {
 		paths := []string{j.dest + ".hls"}
@@ -294,13 +283,24 @@ func (j *job) transfer(ctx context.Context, info probeInfo, stream *singleStream
 			paths = append(paths, j.part, j.meta)
 		}
 		if err := partialfile.RequireAbsent(paths...); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	if info.ranges && info.size > 0 {
-		return j.ranged(ctx, info)
+		f, err := j.ranged(ctx, info)
+		return f, nil, err
 	}
 	return j.single(ctx, info, stream)
+}
+
+func (j *job) checkFreeSpace(size int64) error {
+	if size < 0 || size > math.MaxInt64-freeSpaceMargin {
+		return fmt.Errorf("%w: size %d exceeds addressable free space", ErrInsufficientSpace, size)
+	}
+	if free, err := freeSpace(filepath.Dir(j.part)); err == nil && free < size+freeSpaceMargin {
+		return fmt.Errorf("%w: need %d bytes plus margin, %d available", ErrInsufficientSpace, size, free)
+	}
+	return nil
 }
 
 func (j *job) discard() error {
@@ -370,18 +370,33 @@ func (j *job) createPartial(state checkpoint) (*os.File, string, error) {
 	return f, state.FileID, nil
 }
 
-// commit verifies the closed .part file and renames it into place.
-func (j *job) commit() error {
-	f, _, err := loadPartial(j.part, j.meta, j.identity, j.url)
-	if err != nil {
-		return fmt.Errorf("open completed partial file: %w", err)
-	}
-	if err := j.engine.sum.verify(f); err != nil {
-		_ = f.Close()
-		if errors.Is(err, ErrChecksumMismatch) {
-			_ = j.discard()
+// commit verifies the already-opened, synced .part handle and places it at dest.
+func (j *job) commit(f *os.File, inlineDigest []byte) error {
+	if f == nil {
+		var err error
+		f, _, err = loadPartial(j.part, j.meta, j.identity, j.url)
+		if err != nil {
+			return fmt.Errorf("open completed partial file: %w", err)
 		}
-		return err
+	}
+	if j.engine.sum != nil {
+		var verifyErr error
+		if inlineDigest != nil {
+			verifyErr = j.engine.sum.check(inlineDigest)
+		} else {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("seek partial file for checksum: %w", err)
+			}
+			verifyErr = j.engine.sum.verify(f)
+		}
+		if verifyErr != nil {
+			_ = f.Close()
+			if errors.Is(verifyErr, ErrChecksumMismatch) {
+				_ = j.discard()
+			}
+			return verifyErr
+		}
 	}
 	if err := errors.Join(f.Chmod(j.engine.cfg.FileMode), f.Close()); err != nil {
 		return fmt.Errorf("finalize completed file: %w", err)
@@ -389,7 +404,7 @@ func (j *job) commit() error {
 	if err := j.place(); err != nil {
 		return err
 	}
-	syncDir(filepath.Dir(j.dest))
+	transfer.SyncDir(filepath.Dir(j.dest))
 	_ = os.Remove(j.meta) // the destination is committed; stale metadata is harmless
 	return nil
 }
@@ -398,23 +413,7 @@ func (j *job) commit() error {
 // which fails atomically if dest appeared meanwhile; file systems without
 // hard links (FAT, exFAT) fall back to check-then-rename.
 func (j *job) place() error {
-	if !j.engine.cfg.Overwrite {
-		err := os.Link(j.part, j.dest)
-		if err == nil {
-			_ = os.Remove(j.part)
-			return nil
-		}
-		if errors.Is(err, fs.ErrExist) {
-			return ErrDestinationExists
-		}
-		if _, err := os.Lstat(j.dest); err == nil {
-			return ErrDestinationExists
-		}
-	}
-	if err := os.Rename(j.part, j.dest); err != nil {
-		return fmt.Errorf("rename completed file: %w", err)
-	}
-	return nil
+	return transfer.Place(j.part, j.dest, j.engine.cfg.Overwrite, ErrDestinationExists)
 }
 
 type probeInfo struct {
@@ -442,11 +441,11 @@ func (e *Engine) probe(ctx context.Context, rawURL string, stream *singleStream)
 	for attempt := 0; attempt < e.cfg.MaxAttempts; attempt++ {
 		if attempt > 0 {
 			var retryAfter string
-			var aerr *attemptError
+			var aerr *transfer.AttemptError
 			if errors.As(lastErr, &aerr) {
-				retryAfter = aerr.retryAfter
+				retryAfter = aerr.RetryAfter
 			}
-			if err := sleepBeforeRetry(ctx, attempt-1, retryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
+			if err := transfer.SleepBeforeRetry(ctx, attempt-1, retryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
 				return probeInfo{}, err
 			}
 		}
@@ -458,14 +457,14 @@ func (e *Engine) probe(ctx context.Context, rawURL string, stream *singleStream)
 			return probeInfo{}, ctx.Err()
 		}
 		lastErr = aerr
-		if !aerr.retryable {
+		if !aerr.Retryable {
 			break
 		}
 	}
 	return probeInfo{}, lastErr
 }
 
-func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStream) (probeInfo, *attemptError) {
+func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStream) (probeInfo, *transfer.AttemptError) {
 	response := newStreamResponse(ctx)
 	// Limit the probe itself. A retained body gets its own idle timer once
 	// the downloader is ready to read it.
@@ -478,16 +477,16 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 	}()
 	req, err := e.newRequest(response.ctx, rawURL)
 	if err != nil {
-		return probeInfo{}, fatal(err)
+		return probeInfo{}, transfer.Fatal(err)
 	}
 	req.Header.Set("Range", "bytes=0-0")
 	resp, err := e.cfg.ProbeClient.Do(req)
 	if err != nil {
-		return probeInfo{}, retryable(fmt.Errorf("probe request: %w", logging.HTTPError(err)))
+		return probeInfo{}, transfer.Retryable(fmt.Errorf("probe request: %w", logging.HTTPError(err)))
 	}
 	response.resp = resp
-	if err := identityEncoding(resp); err != nil {
-		return probeInfo{}, fatal(err)
+	if err := transfer.IdentityEncoding(resp); err != nil {
+		return probeInfo{}, transfer.Fatal(err)
 	}
 	info := probeInfo{
 		etag: strongETag(resp.Header.Get("ETag")), lastModified: resp.Header.Get("Last-Modified"),
@@ -499,10 +498,10 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 	case http.StatusPartialContent:
 		start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != 0 || end != 0 {
-			return probeInfo{}, fatal(errors.New("invalid probe Content-Range"))
+			return probeInfo{}, transfer.Fatal(errors.New("invalid probe Content-Range"))
 		}
 		if _, err := io.CopyN(io.Discard, resp.Body, 1); err != nil {
-			return probeInfo{}, retryable(fmt.Errorf("read probe body: %w", err))
+			return probeInfo{}, transfer.Retryable(fmt.Errorf("read probe body: %w", err))
 		}
 		var drain [1]byte
 		_, _ = resp.Body.Read(drain[:])
@@ -512,7 +511,7 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 		info.size = resp.ContentLength
 		if stream != nil && info.size != 0 && resp.Header.Get("Content-Range") == "" {
 			if !timer.Stop() {
-				return probeInfo{}, retryable(fmt.Errorf("probe response: %w", context.DeadlineExceeded))
+				return probeInfo{}, transfer.Retryable(fmt.Errorf("probe response: %w", context.DeadlineExceeded))
 			}
 			stream.first = response
 		}
@@ -522,9 +521,9 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 			info.size = 0
 			return info, nil
 		}
-		return probeInfo{}, fatal(errors.New("probe returned 416 with invalid Content-Range"))
+		return probeInfo{}, transfer.Fatal(errors.New("probe returned 416 with invalid Content-Range"))
 	default:
-		return probeInfo{}, statusError("probe", resp)
+		return probeInfo{}, transfer.StatusError("probe", resp)
 	}
 }
 
@@ -541,21 +540,13 @@ func sourcePath(u *url.URL) string {
 	return httporigin.Key(u) + u.EscapedPath()
 }
 
-// newRequest builds a GET carrying the caller's headers, minus the ones the
-// engine owns: letting callers inject them would break range validation.
+// newRequest builds a GET carrying the pre-sanitized base headers.
 func (e *Engine) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header = e.cfg.Headers.Clone()
-	for _, name := range []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
-		req.Header.Del(name)
-	}
-	req.Header.Set("Accept-Encoding", "identity")
-	if req.Header.Get("User-Agent") == "" {
-		req.Header.Set("User-Agent", e.cfg.UserAgent)
-	}
 	return req, nil
 }
 
@@ -573,34 +564,8 @@ func validateHTTPURL(raw string) error {
 	return nil
 }
 
-func identityEncoding(resp *http.Response) error {
-	if enc := strings.TrimSpace(resp.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-		return errors.New("server returned unsupported Content-Encoding")
-	}
-	return nil
-}
-
-func statusError(what string, resp *http.Response) *attemptError {
-	msg := fmt.Sprintf("%s: HTTP %d", what, resp.StatusCode)
-	if reason := http.StatusText(resp.StatusCode); reason != "" {
-		msg += " " + reason
-	}
-	return &attemptError{
-		err:        &httporigin.StatusError{Code: resp.StatusCode, Diagnostic: msg},
-		retryable:  retryableStatus(resp.StatusCode),
-		retryAfter: resp.Header.Get("Retry-After"),
-	}
-}
-
 // Remote describes a resource as the capability probe saw it.
-type Remote struct {
-	// Filename is the Content-Disposition file name, if the server sent one.
-	Filename        string
-	URL             string // after redirects
-	ContentType     string
-	Size            int64 // -1 when unknown
-	AttachmentProof string
-}
+type Remote = download.Remote
 
 // Inspect probes rawURL without downloading it, for naming and type checks.
 func (e *Engine) Inspect(ctx context.Context, rawURL string) (Remote, error) {

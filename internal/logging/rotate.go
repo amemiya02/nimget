@@ -42,8 +42,17 @@ func (r *RotatingFile) open() error {
 func (r *RotatingFile) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.f == nil {
+		if err := r.open(); err != nil {
+			return 0, err
+		}
+	}
 	if r.size+int64(len(p)) > r.maxBytes && r.size > 0 {
 		if err := r.rotate(); err != nil {
+			// Best-effort reopen so logging stays operational after a transient rename error.
+			if r.f == nil {
+				_ = r.open()
+			}
 			return 0, err
 		}
 	}
@@ -53,8 +62,12 @@ func (r *RotatingFile) Write(p []byte) (int, error) {
 }
 
 func (r *RotatingFile) rotate() error {
-	if err := r.f.Close(); err != nil {
-		return err
+	if r.f != nil {
+		f := r.f
+		r.f = nil
+		if err := f.Close(); err != nil {
+			return err
+		}
 	}
 	for i := r.keep - 1; i >= 1; i-- {
 		_ = os.Rename(fmt.Sprintf("%s.%d", r.path, i), fmt.Sprintf("%s.%d", r.path, i+1))
@@ -68,5 +81,10 @@ func (r *RotatingFile) rotate() error {
 func (r *RotatingFile) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.f.Close()
+	if r.f == nil {
+		return nil
+	}
+	f := r.f
+	r.f = nil
+	return f.Close()
 }

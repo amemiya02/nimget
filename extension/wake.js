@@ -38,11 +38,19 @@ export async function waitForDesktop(timeoutMs = 15_000) {
   return false;
 }
 
-export async function wakeDesktop() {
-  const { [wakeKey]: last } = await chrome.storage.local.get(wakeKey);
-  if (typeof last === "number" && Date.now() - last < retryAfterMs) return false;
-  await chrome.storage.local.set({ [wakeKey]: Date.now() });
-  if (!await launchDesktop() || !await waitForDesktop()) return false;
-  await chrome.storage.local.remove(wakeKey);
-  return true;
+let inFlightWake = null;
+
+export function wakeDesktop() {
+  if (inFlightWake) return inFlightWake;
+  inFlightWake = (async () => {
+    const { [wakeKey]: last } = await chrome.storage.local.get(wakeKey);
+    if (typeof last === "number" && Date.now() - last < retryAfterMs) return false;
+    await chrome.storage.local.set({ [wakeKey]: Date.now() });
+    if (!await launchDesktop() || !await waitForDesktop()) return false;
+    await chrome.storage.local.remove(wakeKey);
+    return true;
+  })().finally(() => {
+    inFlightWake = null;
+  });
+  return inFlightWake;
 }

@@ -69,7 +69,6 @@ const en = {
   "row.recover": "Recover download",
   "row.convert": "Convert to MP4",
   "row.converting": "Converting…",
-  "row.copyLink": "Copy link",
   "col.status": "Status",
   "col.file": "File",
   "col.progress": "Progress",
@@ -153,7 +152,6 @@ const en = {
   "clip.download": "Download",
 
   "toast.saved": "Saved {name}",
-  "toast.copied": "Link copied",
   "toast.imported": "Added {n}; not added:\n{failed}",
   "toast.exported": "Queue exported",
 
@@ -165,7 +163,6 @@ const en = {
   "common.save": "Save",
   "common.remove": "Remove",
   "common.loading": "Loading…",
-  "common.optional": "Optional",
 
   "bulk.group": "Selected tasks",
   "bulk.selectAll": "Select all visible tasks",
@@ -279,6 +276,9 @@ const en = {
   "settings.themeSystem": "System",
   "settings.themeLight": "Light",
   "settings.themeDark": "Dark",
+  "settings.density": "Queue density",
+  "settings.densityComfortable": "Comfortable",
+  "settings.densityCompact": "Compact",
   "settings.autostart": "Start NimGet when I log in",
   "settings.notifications": "Notify when a download finishes or fails",
   "settings.clipboard": "Offer to download copied links and cURL commands",
@@ -413,7 +413,6 @@ const zh: Record<Key, string> = {
   "row.recover": "恢复下载",
   "row.convert": "转换为 MP4",
   "row.converting": "正在转换…",
-  "row.copyLink": "复制链接",
   "col.status": "状态",
   "col.file": "文件",
   "col.progress": "进度",
@@ -497,7 +496,6 @@ const zh: Record<Key, string> = {
   "clip.download": "下载",
 
   "toast.saved": "已保存 {name}",
-  "toast.copied": "链接已复制",
   "toast.imported": "已添加 {n} 个；未添加：\n{failed}",
   "toast.exported": "队列已导出",
 
@@ -509,7 +507,6 @@ const zh: Record<Key, string> = {
   "common.save": "保存",
   "common.remove": "移除",
   "common.loading": "加载中…",
-  "common.optional": "可选",
 
   "bulk.group": "已选任务",
   "bulk.selectAll": "选择所有可见任务",
@@ -623,6 +620,9 @@ const zh: Record<Key, string> = {
   "settings.themeSystem": "跟随系统",
   "settings.themeLight": "浅色",
   "settings.themeDark": "深色",
+  "settings.density": "列表密度",
+  "settings.densityComfortable": "标准",
+  "settings.densityCompact": "紧凑",
   "settings.autostart": "登录时启动 NimGet",
   "settings.notifications": "下载完成或失败时通知",
   "settings.clipboard": "复制链接或 cURL 命令时提示下载",
@@ -686,7 +686,7 @@ const zh: Record<Key, string> = {
   "eta.long": "超过 99 小时",
 };
 
-export type Lang = "en" | "zh-CN";
+type Lang = "en" | "zh-CN";
 export type T = (key: Key, vars?: Record<string, string | number>) => string;
 
 const catalogues: Record<Lang, Record<Key, string>> = { en, "zh-CN": zh };
@@ -700,9 +700,9 @@ export function resolveLang(setting?: string): Lang {
 export function translator(lang: Lang): T {
   const table = catalogues[lang];
   return (key, vars) => {
-    let s = table[key] ?? en[key] ?? key;
-    if (vars) for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v));
-    return s;
+    const s = table[key] ?? en[key] ?? key;
+    if (!vars) return s;
+    return s.replace(/\{([A-Za-z0-9_]+)\}/g, (match, k) => (Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : match));
   };
 }
 

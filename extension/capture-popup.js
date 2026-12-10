@@ -1,10 +1,9 @@
+import { get, setText, t } from "./dom.js";
 import {
   captureResultKey, captureSettingsKey, normalizeExcludedSite, normalizeExcludedType, parseCaptureExclusions,
   readCaptureSettings,
 } from "./capture-settings.js";
 
-const get = (id) => document.getElementById(id);
-const t = (key, substitutions) => chrome.i18n.getMessage(key, substitutions);
 const form = get("capture-settings");
 const enabled = get("capture-enabled");
 const sites = get("capture-sites");
@@ -69,8 +68,7 @@ form.addEventListener("submit", async (event) => {
 });
 
 function renderResult(message) {
-  const content = message ? t(message) : "";
-  if (result.textContent !== content) result.textContent = content;
+  setText(result, message ? t(message) : "");
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {

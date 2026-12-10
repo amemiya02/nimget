@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/amemiya02/nimget/internal/download"
+	"github.com/amemiya02/nimget/internal/manager"
 )
 
 type MissingDownloadFile struct {
@@ -17,30 +18,28 @@ type MissingDownloadFile struct {
 
 // MissingDownloadFiles checks the recorded destinations of completed tasks.
 func (d *Desktop) MissingDownloadFiles(ctx context.Context, ids []string) (map[string]MissingDownloadFile, error) {
-	m, err := d.manager()
-	if err != nil {
-		return nil, err
-	}
-	missing := make(map[string]MissingDownloadFile)
-	items, err := m.GetMany(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range items {
-		if err := ctx.Err(); err != nil {
+	return withManager(d, func(m *manager.Manager) (map[string]MissingDownloadFile, error) {
+		missing := make(map[string]MissingDownloadFile)
+		items, err := m.GetMany(ctx, ids)
+		if err != nil {
 			return nil, err
 		}
-		if item.Status != download.StatusCompleted {
-			continue
-		}
-		if exists, err := downloadedOutputExists(item); err == nil && !exists {
-			missing[item.ID] = MissingDownloadFile{
-				Destination:   item.Destination,
-				FolderMissing: downloadFolderMissing(filepath.Dir(item.Destination)),
+		for _, item := range items {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if item.Status != download.StatusCompleted {
+				continue
+			}
+			if exists, err := downloadedOutputExists(item); err == nil && !exists {
+				missing[item.ID] = MissingDownloadFile{
+					Destination:   item.Destination,
+					FolderMissing: downloadFolderMissing(filepath.Dir(item.Destination)),
+				}
 			}
 		}
-	}
-	return missing, nil
+		return missing, nil
+	})
 }
 
 func directoryOutput(item download.Item) bool {

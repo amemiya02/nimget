@@ -158,12 +158,8 @@ func lookupDHT(ctx context.Context, server *dht.Server, tor *torrent.Torrent, ha
 		if err == nil {
 			consumeDHTPeers(ctx, tor, lookup)
 		}
-		timer := time.NewTimer(30 * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !sleepContext(ctx, 30*time.Second) {
 			return
-		case <-timer.C:
 		}
 	}
 }
@@ -186,18 +182,10 @@ func consumeDHTPeers(ctx context.Context, tor *torrent.Torrent, lookup *dht.Anno
 			if info := tor.Info(); info != nil && info.Private != nil && *info.Private {
 				return
 			}
-			peers := make([]torrent.PeerInfo, 0, min(len(result.Peers), 200))
-			for _, peer := range result.Peers {
-				addr := validPeerAddress(peer.IP, peer.Port)
-				if addr == nil {
-					continue
-				}
-				peers = append(peers, torrent.PeerInfo{Addr: addr, Source: torrent.PeerSourceDhtGetPeers})
-				if len(peers) == cap(peers) {
-					break
-				}
-			}
-			tor.AddPeers(peers)
+			addDiscoveredPeers(tor, torrent.PeerSourceDhtGetPeers, len(result.Peers), func(i int) (net.IP, int, []byte) {
+				p := result.Peers[i]
+				return p.IP, p.Port, nil
+			})
 		}
 	}
 }

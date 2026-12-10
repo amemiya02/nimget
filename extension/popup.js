@@ -1,10 +1,8 @@
-import { renderRetryList } from "./retry-list.js";
+import { get, setDocumentLang, setText, t } from "./dom.js";
 import { ensurePaired, pairingStatus, requestPairing } from "./pairing.js";
 import { manualHandoffPrefix, manualHandoffResult } from "./handoff.js";
 import { launchDesktop } from "./wake.js";
 
-const get = (id) => document.getElementById(id);
-const t = (key, substitutions) => chrome.i18n.getMessage(key, substitutions);
 const status = get("status");
 const details = get("details");
 const confirmation = get("confirmation");
@@ -13,7 +11,7 @@ const code = get("code");
 const button = get("pair");
 const openDesktop = get("open-desktop");
 
-document.documentElement.lang = t("@@ui_locale").replaceAll("_", "-");
+setDocumentLang();
 get("code-label").textContent = t("approvalCode");
 button.textContent = t("pair");
 openDesktop.textContent = t("openDesktop");
@@ -27,13 +25,20 @@ const labels = {
   revoked: "revoked",
 };
 
-function setText(element, value) {
-  if (element.textContent !== value) element.textContent = value;
+function renderRetryList(list, rows) {
+  const active = document.activeElement;
+  const action = list.contains(active) ? active?.dataset.retryAction : undefined;
+  list.replaceChildren(...rows);
+  list.hidden = rows.length === 0;
+  if (action) {
+    [...list.querySelectorAll("button")].find((b) => b.dataset.retryAction === action)?.focus();
+  }
 }
 
 function render(result, failure) {
   const state = labels[result.status] ?? "disconnected";
   const pending = state === "pending";
+  status.closest(".status-card")?.setAttribute("data-state", failure ? "error" : state);
   setText(status, t(state));
   setText(details, t(failure ?? `${state}Detail`));
   confirmation.hidden = !pending;

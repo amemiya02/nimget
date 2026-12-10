@@ -1,18 +1,21 @@
 import { useId, useState, type FormEvent } from "react";
 import { Info } from "lucide-react";
 import { Desktop, Failure, Item, Patch, Phase, Recovery, SourceKind, Status } from "./api";
-import { bytes, parseSpeed, speedText, taskStatus } from "./format";
+import { bytes, parseOptionalConnections, parseSpeed, speedText, taskStatus } from "./format";
 import { useI18n } from "./i18n";
 import { taskFailure } from "./taskFailure";
-import { Modal } from "./ui";
+import { InputField, Modal } from "./ui";
+import { QueueStore, useQueueItem } from "./useQueue";
 
-export default function TaskDetailsDialog({ item, fileNotice, onClose, onRecover, focusFallback }: {
+export default function TaskDetailsDialog({ queue, item: fallback, fileNotice, onClose, onRecover, focusFallback }: {
+  queue: QueueStore;
   item: Item;
   fileNotice?: string;
   onClose: () => void;
   onRecover: () => void;
   focusFallback: () => void;
 }) {
+  const item = useQueueItem(queue, fallback.id) ?? fallback;
   const { t } = useI18n();
   const id = useId();
   const [priority, setPriority] = useState(item.priority);
@@ -40,9 +43,8 @@ export default function TaskDetailsDialog({ item, fileNotice, onClose, onRecover
     if (changed.priority) patch.priority = priority;
     if (consentChanged) patch.directConnectionAllowed = directConsent;
     if (changed.connections) {
-      const value = connections.trim();
-      const count = Number(value);
-      if (value && (!/^\d+$/.test(value) || count < 1 || count > 32)) {
+      const count = parseOptionalConnections(connections);
+      if (count === null) {
         setInvalid("connections");
         setError(t("details.connectionsError"));
         form.querySelector<HTMLInputElement>("[name=connections]")?.focus();
@@ -52,9 +54,7 @@ export default function TaskDetailsDialog({ item, fileNotice, onClose, onRecover
     }
     if (changed.speedLimit) {
       try {
-        const speed = parseSpeed(limit);
-        if (!Number.isSafeInteger(speed)) throw new RangeError();
-        patch.speedLimit = speed;
+        patch.speedLimit = parseSpeed(limit);
       } catch {
         setInvalid("speedLimit");
         setError(t("details.speedError"));
@@ -72,7 +72,6 @@ export default function TaskDetailsDialog({ item, fileNotice, onClose, onRecover
     }
   };
 
-  const describe = (field: "connections" | "speedLimit") => `${id}-${field}-hint${invalid === field ? ` ${id}-error` : ""}`;
   const done = bytes(item.completed);
   const retry = async () => {
     setBusy(true);
@@ -161,31 +160,49 @@ export default function TaskDetailsDialog({ item, fileNotice, onClose, onRecover
             </span>
           </div>
         )}
-        {!magnet && <><div className="field">
-          <label className="field-label" htmlFor={`${id}-connections`}>{t("add.connections")}</label>
-          <input id={`${id}-connections`} name="connections" inputMode="numeric" placeholder={t("add.default")} value={connections} disabled={busy} aria-describedby={describe("connections")} aria-invalid={invalid === "connections"} onChange={(event) => {
-            setConnections(event.target.value);
-            setChanged({ ...changed, connections: true });
-            if (invalid === "connections") {
-              setInvalid(null);
-              setError("");
-            }
-          }} />
-          <span className="hint" id={`${id}-connections-hint`}>{t("details.connectionsHint")}</span>
-        </div>
-        <div className="field">
-          <label className="field-label" htmlFor={`${id}-speedLimit`}>{t("add.speedLimit")}</label>
-          <input id={`${id}-speedLimit`} name="speedLimit" placeholder={t("details.unlimited")} value={limit} disabled={busy} aria-describedby={describe("speedLimit")} aria-invalid={invalid === "speedLimit"} onChange={(event) => {
-            setLimit(event.target.value);
-            setChanged({ ...changed, speedLimit: true });
-            if (invalid === "speedLimit") {
-              setInvalid(null);
-              setError("");
-            }
-          }} />
-          <span className="hint" id={`${id}-speedLimit-hint`}>{t("details.speedHint")}</span>
-        </div>
-        </>}
+        {!magnet && (
+          <>
+            <InputField
+              id={`${id}-connections`}
+              name="connections"
+              label={t("add.connections")}
+              hint={t("details.connectionsHint")}
+              inputMode="numeric"
+              placeholder={t("add.default")}
+              value={connections}
+              disabled={busy}
+              aria-invalid={invalid === "connections"}
+              describedBy={invalid === "connections" ? `${id}-error` : undefined}
+              onChange={(event) => {
+                setConnections(event.target.value);
+                setChanged({ ...changed, connections: true });
+                if (invalid === "connections") {
+                  setInvalid(null);
+                  setError("");
+                }
+              }}
+            />
+            <InputField
+              id={`${id}-speedLimit`}
+              name="speedLimit"
+              label={t("add.speedLimit")}
+              hint={t("details.speedHint")}
+              placeholder={t("details.unlimited")}
+              value={limit}
+              disabled={busy}
+              aria-invalid={invalid === "speedLimit"}
+              describedBy={invalid === "speedLimit" ? `${id}-error` : undefined}
+              onChange={(event) => {
+                setLimit(event.target.value);
+                setChanged({ ...changed, speedLimit: true });
+                if (invalid === "speedLimit") {
+                  setInvalid(null);
+                  setError("");
+                }
+              }}
+            />
+          </>
+        )}
         {error && <p className="error-text" id={`${id}-error`} role="alert">{error}</p>}
       </form>
     </Modal>

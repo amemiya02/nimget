@@ -19,18 +19,25 @@ func leafOK(name string) bool {
 		!strings.ContainsAny(name, "/\\:\x00")
 }
 
-// RootIdentity identifies the opened directory itself, even if its name changes.
-func RootIdentity(root *os.Root) (string, error) {
+func withRootDir[T any](root *os.Root, fn func(*os.File) (T, error)) (T, error) {
 	parent, err := root.Open(".")
 	if err != nil {
-		return "", err
+		var zero T
+		return zero, err
 	}
 	defer parent.Close()
-	object, err := handleIdentity(parent)
-	if err == nil && (!object.Directory || object.ID == "") {
-		return "", errors.New("download directory identity is unavailable")
-	}
-	return object.ID, err
+	return fn(parent)
+}
+
+// RootIdentity identifies the opened directory itself, even if its name changes.
+func RootIdentity(root *os.Root) (string, error) {
+	return withRootDir(root, func(parent *os.File) (string, error) {
+		object, err := handleIdentity(parent)
+		if err == nil && (!object.Directory || object.ID == "") {
+			return "", errors.New("download directory identity is unavailable")
+		}
+		return object.ID, err
+	})
 }
 
 // InspectRooted checks a single leaf without following links.
@@ -38,12 +45,9 @@ func InspectRooted(root *os.Root, name string) (Object, error) {
 	if !leafOK(name) {
 		return Object{}, Collision("invalid leaf name")
 	}
-	parent, err := root.Open(".")
-	if err != nil {
-		return Object{}, err
-	}
-	defer parent.Close()
-	return inspectRooted(parent, name)
+	return withRootDir(root, func(parent *os.File) (Object, error) {
+		return inspectRooted(parent, name)
+	})
 }
 
 // OpenRootedDirectory opens a real child directory and checks that its handle
@@ -108,12 +112,10 @@ func MoveRooted(root *os.Root, source, dest string, expected Object) error {
 	if !leafOK(source) || !leafOK(dest) || expected.ID == "" {
 		return Collision("invalid publication source or destination")
 	}
-	parent, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	return moveRooted(parent, source, dest, expected)
+	_, err := withRootDir(root, func(parent *os.File) (struct{}, error) {
+		return struct{}{}, moveRooted(parent, source, dest, expected)
+	})
+	return err
 }
 
 // RenameRooted moves an occupied leaf into an absent leaf on the same volume.
@@ -122,17 +124,12 @@ func RenameRooted(from *os.Root, source string, to *os.Root, dest string) error 
 	if !leafOK(source) || !leafOK(dest) {
 		return Collision("invalid rooted rename source or destination")
 	}
-	parent, err := from.Open(".")
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	target, err := to.Open(".")
-	if err != nil {
-		return err
-	}
-	defer target.Close()
-	return renameRooted(parent, source, target, dest, Object{})
+	_, err := withRootDir(from, func(parent *os.File) (struct{}, error) {
+		return withRootDir(to, func(target *os.File) (struct{}, error) {
+			return struct{}{}, renameRooted(parent, source, target, dest, Object{})
+		})
+	})
+	return err
 }
 
 // MkdirPrivate creates a directory confined to the current user.
@@ -149,19 +146,15 @@ func RemovePrivateDirectory(root *os.Root, name string, expected Object) error {
 	if !leafOK(name) || !expected.Directory || expected.ID == "" {
 		return Collision("invalid private directory")
 	}
-	parent, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	return removePrivateDirectory(parent, name, expected)
+	_, err := withRootDir(root, func(parent *os.File) (struct{}, error) {
+		return struct{}{}, removePrivateDirectory(parent, name, expected)
+	})
+	return err
 }
 
 func SyncRoot(root *os.Root) error {
-	parent, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	return syncRoot(parent)
+	_, err := withRootDir(root, func(parent *os.File) (struct{}, error) {
+		return struct{}{}, syncRoot(parent)
+	})
+	return err
 }

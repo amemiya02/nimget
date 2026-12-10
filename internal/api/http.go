@@ -129,11 +129,11 @@ func (h *Handler) guard(next, extension http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
 		if err != nil {
-			host = r.Host
+			host = strings.TrimSuffix(strings.TrimPrefix(r.Host, "["), "]")
 		}
 		// Rejecting other names defeats DNS rebinding, where a hostile domain
 		// resolves to 127.0.0.1 and the browser sends Host: evil.example.
-		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		if host != "127.0.0.1" && !strings.EqualFold(host, "localhost") && host != "::1" {
 			writeError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Host is not a loopback name")
 			return
 		}
@@ -170,13 +170,17 @@ func (h *Handler) authorized(r *http.Request) bool {
 	if h.token == "" {
 		return false
 	}
-	presented, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	presented, ok := bearerToken(r)
 	// EventSource cannot send headers, so the event stream also accepts the
 	// token as a query parameter. It is never logged.
 	if !ok && r.URL.Path == "/v1/events" {
 		presented, ok = r.URL.Query().Get("token"), true
 	}
 	return ok && subtle.ConstantTimeCompare([]byte(presented), []byte(h.token)) == 1
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	return strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 }
 
 func (h *Handler) ping(w http.ResponseWriter, _ *http.Request) {
@@ -194,10 +198,20 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 
 // decode reads a JSON body strictly, answering 400 itself on failure.
 func decode(w http.ResponseWriter, r *http.Request, into any) bool {
+	return decodeJSON(w, r, into, false)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, into any, redact bool) bool {
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(into); err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body: "+err.Error())
+		msg := "Invalid request body: " + err.Error()
+		if redact {
+			// JSON errors can contain unknown field names from the request. Never
+			// quote the input of an endpoint that receives embedded credentials.
+			msg = "Invalid handoff request body"
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", msg)
 		return false
 	}
 	return true

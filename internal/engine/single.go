@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 
 	"github.com/amemiya02/nimget/internal/logging"
+	"github.com/amemiya02/nimget/internal/transfer"
 )
 
 // singleStream owns a full response returned by the probe until the first
@@ -28,7 +29,7 @@ type streamResponse struct {
 	resp   *http.Response
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-	stall  *stallTimer
+	stall  *transfer.StallTimer
 }
 
 func newStreamResponse(ctx context.Context) *streamResponse {
@@ -47,23 +48,23 @@ func (r *streamResponse) close() {
 }
 
 // open takes the retained body once. Every later attempt starts a fresh GET.
-func (s *singleStream) open(ctx context.Context, j *job, etag string) (*streamResponse, *attemptError) {
+func (s *singleStream) open(ctx context.Context, j *job, etag string) (*streamResponse, *transfer.AttemptError) {
 	timeout := j.engine.cfg.StallTimeout
 	response := s.first
 	if response == nil {
 		response = newStreamResponse(ctx)
 	}
 	s.first = nil
-	response.stall = newStallTimer(timeout, func() { response.cancel(ErrStalled) })
+	response.stall = transfer.NewStallTimer(timeout, func() { response.cancel(ErrStalled) })
 	if response.resp != nil {
-		response.stall.arm()
+		response.stall.Arm()
 		return response, nil
 	}
 
-	req, err := j.engine.newRequest(response.stall.trace(response.ctx), j.url)
+	req, err := j.engine.newRequest(response.stall.Trace(response.ctx), j.url)
 	if err != nil {
 		response.close()
-		return nil, fatal(err)
+		return nil, transfer.Fatal(err)
 	}
 	if etag != "" {
 		req.Header.Set("If-Match", etag)
@@ -78,122 +79,153 @@ func (s *singleStream) open(ctx context.Context, j *job, etag string) (*streamRe
 	return response, nil
 }
 
-func interruptedStream(ctx, reqCtx context.Context, err error) *attemptError {
+func interruptedStream(ctx, reqCtx context.Context, err error) *transfer.AttemptError {
 	if errors.Is(context.Cause(reqCtx), ErrStalled) && ctx.Err() == nil {
 		err = ErrStalled
 	}
-	return retryable(fmt.Errorf("download: %w", err))
+	return transfer.Retryable(fmt.Errorf("download: %w", err))
 }
 
 // single downloads over one stream, using the probe body when the server
-// ignored Range. Each attempt restarts from zero.
-func (j *job) single(ctx context.Context, info probeInfo, stream *singleStream) error {
+// ignored Range. Each attempt restarts from zero. Returns the open, synced
+// partial file and optional inline checksum digest.
+func (j *job) single(ctx context.Context, info probeInfo, stream *singleStream) (*os.File, []byte, error) {
 	e := j.engine
 	if err := j.discard(); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if info.size > 0 {
-		if free, err := freeSpace(filepath.Dir(j.part)); err == nil && free < info.size+freeSpaceMargin {
-			return fmt.Errorf("%w: need %d bytes plus margin, %d available", ErrInsufficientSpace, info.size, free)
+		if err := j.checkFreeSpace(info.size); err != nil {
+			return nil, nil, err
 		}
 	}
 	f, _, err := j.createPartial(checkpoint{Version: checkpointVersion, Identity: j.identity})
 	if err != nil {
-		return fmt.Errorf("create partial file: %w", err)
+		return nil, nil, fmt.Errorf("create partial file: %w", err)
 	}
-	defer f.Close()
+	keepOpen := false
+	defer func() {
+		if !keepOpen {
+			_ = f.Close()
+		}
+	}()
 	if stream.first != nil {
 		// A server can advertise the full size on the Range probe but leave
 		// its body incomplete. A failed probe body does not consume any of
 		// the ordinary GET attempts.
-		first := j.singleOnce(ctx, info, f, stream)
+		digest, first := j.singleOnce(ctx, info, f, stream)
 		if first == nil {
-			return nil
+			keepOpen = true
+			return f, digest, nil
 		}
-		if !first.retryable {
-			return first
+		if !first.Retryable {
+			return nil, nil, first
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
-	var last *attemptError
+	var last *transfer.AttemptError
 	for attempt := 0; attempt < e.cfg.MaxAttempts; attempt++ {
 		if last != nil {
-			if err := sleepBeforeRetry(ctx, attempt-1, last.retryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
-				return err
+			if err := transfer.SleepBeforeRetry(ctx, attempt-1, last.RetryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
+				return nil, nil, err
 			}
 		}
-		last = j.singleOnce(ctx, info, f, stream)
+		var digest []byte
+		digest, last = j.singleOnce(ctx, info, f, stream)
 		if last == nil {
-			return nil
+			keepOpen = true
+			return f, digest, nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		if !last.retryable {
+		if !last.Retryable {
 			break
 		}
 	}
-	return last
+	return nil, nil, last
 }
 
-func (j *job) singleOnce(ctx context.Context, info probeInfo, f *os.File, stream *singleStream) *attemptError {
+func (j *job) singleOnce(ctx context.Context, info probeInfo, f *os.File, stream *singleStream) ([]byte, *transfer.AttemptError) {
 	e := j.engine
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return fatal(fmt.Errorf("seek partial file: %w", err))
+		return nil, transfer.Fatal(fmt.Errorf("seek partial file: %w", err))
 	}
 	if err := f.Truncate(0); err != nil {
-		return fatal(fmt.Errorf("truncate partial file: %w", err))
+		return nil, transfer.Fatal(fmt.Errorf("truncate partial file: %w", err))
 	}
 	j.progress.completed.Store(0)
 	j.progress.total.Store(info.size)
+	var h hash.Hash
+	if e.sum != nil {
+		h = e.sum.new()
+	}
 	if info.size == 0 {
-		return closeSynced(f)
+		if err := syncFile(f); err != nil {
+			return nil, err
+		}
+		if h != nil {
+			return h.Sum(nil), nil
+		}
+		return nil, nil
 	}
 
 	response, aerr := stream.open(ctx, j, info.etag)
 	if aerr != nil {
-		return aerr
+		return nil, aerr
 	}
 	defer response.close()
 	resp := response.resp
-	if err := identityEncoding(resp); err != nil {
-		return fatal(err)
+	if err := transfer.IdentityEncoding(resp); err != nil {
+		return nil, transfer.Fatal(err)
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusPreconditionFailed:
-		return fatal(ErrSourceChanged)
+		return nil, transfer.Fatal(ErrSourceChanged)
 	default:
-		return statusError("download", resp)
+		return nil, transfer.StatusError("download", resp)
 	}
 	if info.etag != "" && strongETag(resp.Header.Get("ETag")) != info.etag {
-		return fatal(ErrSourceChanged)
+		return nil, transfer.Fatal(ErrSourceChanged)
 	}
 	total := resp.ContentLength
 	j.progress.total.Store(total)
 
-	bufPtr := getTransferBuf()
-	defer putTransferBuf(bufPtr)
+	bufPtr := transfer.GetBuffer()
+	defer transfer.PutBuffer(bufPtr)
 	buf := *bufPtr
 	hasLimiters := len(e.cfg.Limiters) > 0
+	limitedNow := hasLimiters && e.limited()
+	var sinceCheck int64
 	var written int64
 	for {
+		if hasLimiters && !limitedNow && sinceCheck >= bufferSize {
+			limitedNow = e.limited()
+			sinceCheck = 0
+		}
 		limit := int64(bufferSize)
-		if hasLimiters {
+		if limitedNow {
 			limit = e.limit(limit)
 		}
 		n, readErr := resp.Body.Read(buf[:limit])
 		if n > 0 {
 			response.stall.Pause()
-			if hasLimiters {
+			if limitedNow {
 				if err := e.wait(ctx, n); err != nil {
-					return interruptedStream(ctx, response.ctx, err)
+					return nil, interruptedStream(ctx, response.ctx, err)
 				}
+				limitedNow = e.limited()
+			} else if hasLimiters {
+				sinceCheck += int64(n)
+			}
+			if h != nil {
+				_, _ = h.Write(buf[:n])
 			}
 			if _, err := f.Write(buf[:n]); err != nil {
-				return fatal(fmt.Errorf("write partial file: %w", err))
+				return nil, transfer.Fatal(fmt.Errorf("write partial file: %w", err))
 			}
 			response.stall.Resume()
 			written += int64(n)
@@ -203,22 +235,25 @@ func (j *job) singleOnce(ctx context.Context, info probeInfo, f *os.File, stream
 			break
 		}
 		if readErr != nil {
-			return interruptedStream(ctx, response.ctx, readErr)
+			return nil, interruptedStream(ctx, response.ctx, readErr)
 		}
 	}
 	if total >= 0 && written != total {
-		return retryable(fmt.Errorf("short response: got %d bytes, want %d", written, total))
+		return nil, transfer.Retryable(fmt.Errorf("short response: got %d bytes, want %d", written, total))
 	}
 	j.progress.total.Store(written)
-	return closeSynced(f)
+	if err := syncFile(f); err != nil {
+		return nil, err
+	}
+	if h != nil {
+		return h.Sum(nil), nil
+	}
+	return nil, nil
 }
 
-func closeSynced(f *os.File) *attemptError {
+func syncFile(f *os.File) *transfer.AttemptError {
 	if err := f.Sync(); err != nil {
-		return fatal(fmt.Errorf("sync partial file: %w", err))
-	}
-	if err := f.Close(); err != nil {
-		return fatal(fmt.Errorf("close partial file: %w", err))
+		return transfer.Fatal(fmt.Errorf("sync partial file: %w", err))
 	}
 	return nil
 }

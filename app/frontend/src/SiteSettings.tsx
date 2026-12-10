@@ -1,7 +1,8 @@
-import { useLayoutEffect, useRef, useState, type InputHTMLAttributes } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Site } from "./api";
 import { useI18n, type T } from "./i18n";
+import { InputField } from "./ui";
 
 const maskedPassword = "********"; // settings.Masked in the service contract.
 const headerName = /^[!#$%&'*+.\-^_`|~0-9A-Za-z]+$/;
@@ -83,23 +84,6 @@ export function siteValues(sites: SiteDraft[]): Site[] {
   }));
 }
 
-function SiteField({ id, label, hint, error, ...input }: InputHTMLAttributes<HTMLInputElement> & {
-  id: string;
-  label: string;
-  hint?: string;
-  error?: string;
-}) {
-  const description = [hint && `${id}-hint`, error && `${id}-error`].filter(Boolean).join(" ");
-  return (
-    <div className="field">
-      <label className="field-label" htmlFor={id}>{label}</label>
-      <input {...input} id={id} aria-invalid={!!error} aria-describedby={description || undefined} />
-      {hint && <span className="hint" id={`${id}-hint`}>{hint}</span>}
-      {error && <span className="form-error" id={`${id}-error`}>{error}</span>}
-    </div>
-  );
-}
-
 export default function SiteSettings({ sites, onChange, errors, focusInvalid }: {
   sites: SiteDraft[];
   onChange: (sites: SiteDraft[]) => void;
@@ -155,14 +139,14 @@ export default function SiteSettings({ sites, onChange, errors, focusInvalid }: 
         return (
           <fieldset className="site-rule" key={site.id}>
             <legend>{title}</legend>
-            <SiteField {...field("host")} label={t("settings.siteHost")} placeholder="example.com" required spellCheck={false} />
+            <InputField {...field("host")} label={t("settings.siteHost")} placeholder="example.com" required spellCheck={false} />
             <div className="site-field-pair">
-              <SiteField {...field("connections")} label={t("settings.connections")} inputMode="numeric" placeholder={t("add.default")} />
-              <SiteField {...field("hostConnections")} label={t("settings.hostConnections")} inputMode="numeric" placeholder={t("add.default")} />
+              <InputField {...field("connections")} label={t("settings.connections")} inputMode="numeric" placeholder={t("add.default")} />
+              <InputField {...field("hostConnections")} label={t("settings.hostConnections")} inputMode="numeric" placeholder={t("add.default")} />
             </div>
             <div className="site-field-pair">
-              <SiteField {...field("username")} label={t("settings.siteUsername")} autoComplete="off" spellCheck={false} />
-              <SiteField {...field("password")} label={t("settings.sitePassword")} type="password" autoComplete="new-password"
+              <InputField {...field("username")} label={t("settings.siteUsername")} autoComplete="off" spellCheck={false} />
+              <InputField {...field("password")} label={t("settings.sitePassword")} type="password" autoComplete="new-password"
                 hint={site.original.password === maskedPassword ? t("settings.sitePasswordSaved") : undefined} />
             </div>
 
@@ -175,9 +159,9 @@ export default function SiteSettings({ sites, onChange, errors, focusInvalid }: 
                 });
                 return (
                   <div className="site-header" key={header.id}>
-                    <SiteField id={`${headerID}-name`} label={t("settings.siteHeaderName")} required spellCheck={false}
+                    <InputField id={`${headerID}-name`} label={t("settings.siteHeaderName")} required spellCheck={false}
                       error={errors.get(`${headerID}-name`)} value={header.name} onChange={(event) => update({ name: event.target.value })} />
-                    <SiteField id={`${headerID}-value`} label={t("settings.siteHeaderValue")} spellCheck={false}
+                    <InputField id={`${headerID}-value`} label={t("settings.siteHeaderValue")} spellCheck={false}
                       value={header.value} onChange={(event) => update({ value: event.target.value })} />
                     <button type="button" className="icon ghost" aria-label={t("settings.removeHeader")} onClick={() => {
                       updateSite(site.id, { headers: site.headers.filter((entry) => entry.id !== header.id) });

@@ -1,7 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Pause, Play, RotateCw, Trash2, X } from "lucide-react";
-import { Desktop, Item, Recovery, Status, TaskAction, message } from "./api";
-import { taskName } from "./format";
+import { Desktop, Item, Status, TaskAction, message } from "./api";
+import { canPause, canRemove, canResume, canRetry, taskName } from "./format";
 import { useI18n } from "./i18n";
 import { Modal } from "./ui";
 
@@ -16,17 +16,12 @@ const actions = [
 
 function eligible(item: Item, action: TaskAction): boolean {
   switch (action) {
-    case TaskActionPause:
-      return item.status === Status.StatusQueued || item.status === Status.StatusRunning;
-    case TaskActionResume:
-      return item.status === Status.StatusPaused && item.recovery !== Recovery.RecoveryRestartRequired;
-    case TaskActionRetry:
-      return item.status === Status.StatusFailed && !item.duplicateOf && item.recovery !== Recovery.RecoveryRestartRequired;
+    case TaskActionPause: return canPause(item);
+    case TaskActionResume: return canResume(item);
+    case TaskActionRetry: return canRetry(item);
     case TaskActionRemoveRecords:
-    case TaskActionRemoveFiles:
-      return item.status !== Status.StatusRunning;
-    default:
-      return false;
+    case TaskActionRemoveFiles: return canRemove(item);
+    default: return false;
   }
 }
 
@@ -50,6 +45,7 @@ export default function BulkTaskActions({
   onConfirm,
   onRemovalResult,
   confirming,
+  focusFallback,
   refresh,
 }: {
   visibleCount: number;
@@ -60,6 +56,7 @@ export default function BulkTaskActions({
   onConfirm: (items: Item[] | null) => void;
   onRemovalResult: (report: BulkActionReport) => void;
   confirming: Item[] | null;
+  focusFallback: () => void;
   refresh: () => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -131,8 +128,32 @@ export default function BulkTaskActions({
     { succeeded: 0, failed: 0, skipped: 0, unknown: 0 },
   );
   const actionLabel = report && actions.find((action) => action.action === report.action)?.label;
-  const removable = confirming ? new Set(selected.filter((item) => eligible(item, TaskActionRemoveRecords)).map((item) => item.id)) : null;
-  const confirmedIDs = confirming?.filter((item) => eligible(item, TaskActionRemoveRecords) && removable?.has(item.id)).map((item) => item.id) ?? [];
+  // Single pass over selected items for all four bulk action counts.
+  const actionCounts = useMemo(() => {
+    const counts: Partial<Record<TaskAction, number>> = {
+      [TaskActionPause]: 0,
+      [TaskActionResume]: 0,
+      [TaskActionRetry]: 0,
+      [TaskActionRemoveRecords]: 0,
+    };
+    for (const item of selected) {
+      if (canPause(item)) counts[TaskActionPause]!++;
+      if (canResume(item)) counts[TaskActionResume]!++;
+      if (canRetry(item)) counts[TaskActionRetry]!++;
+      if (canRemove(item)) counts[TaskActionRemoveRecords]!++;
+    }
+    return counts;
+  }, [selected]);
+  // Revalidate confirmed targets against live state: also exclude tasks that transitioned
+  // from unfinished to Completed after the dialog opened so Remove-with-files never deletes
+  // a newly finished download silently.
+  const selectedByID = confirming ? new Map(selected.map((item) => [item.id, item])) : null;
+  const confirmedIDs = confirming?.filter((frozen) => {
+    if (!canRemove(frozen)) return false;
+    const live = selectedByID?.get(frozen.id);
+    if (!live || !canRemove(live)) return false;
+    return frozen.status === Status.StatusCompleted || live.status !== Status.StatusCompleted;
+  }).map((item) => item.id) ?? [];
 
   return (
     <>
@@ -151,7 +172,7 @@ export default function BulkTaskActions({
         {picked > 0 && (
           <div className="selection-actions">
             {actions.map(({ action, label, icon: Icon }) => {
-              const count = selected.filter((item) => eligible(item, action)).length;
+              const count = actionCounts[action] ?? 0;
               return (
                 <button
                   key={action}
@@ -202,6 +223,7 @@ export default function BulkTaskActions({
           icon={Trash2}
           tone="danger"
           onClose={() => onConfirm(null)}
+          focusFallback={focusFallback}
           footer={
             <div className="bulk-confirm-actions">
               <button data-initial-focus onClick={() => onConfirm(null)}>{t("common.cancel")}</button>

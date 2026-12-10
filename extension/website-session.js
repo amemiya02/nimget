@@ -39,12 +39,16 @@ export async function createWebsiteSessionDraft(handoffId, info, tabId, scope) {
   await chrome.storage.session.set({ [draftPrefix + handoffId]: draft });
 }
 
-export async function readWebsiteSessionDraft(handoffId) {
-  const key = draftPrefix + handoffId;
-  const { [key]: draft } = await chrome.storage.session.get(key);
-  if (draft && Date.now() - draft.createdAt < draftLifetime) return draft;
+async function readSessionEntry(prefix, handoffId, isFresh) {
+  const key = prefix + handoffId;
+  const { [key]: value } = await chrome.storage.session.get(key);
+  if (value && isFresh(value)) return value;
   await chrome.storage.session.remove(key);
   return null;
+}
+
+export function readWebsiteSessionDraft(handoffId) {
+  return readSessionEntry(draftPrefix, handoffId, (draft) => Date.now() - draft.createdAt < draftLifetime);
 }
 
 export function removeWebsiteSessionDraft(handoffId) {
@@ -74,7 +78,11 @@ export async function readWebsiteSession({ url, referer, tabId }) {
     if (cookie.expirationDate !== undefined) expiresAt = Math.min(expiresAt, Math.floor(cookie.expirationDate));
   }
   if (cookies.length === 0) return null;
-  return { cookie: cookies.join("; "), referer, userAgent: navigator.userAgent, expiresAt };
+  const cookieHeader = cookies.join("; ");
+  // Match NimGet's 32 KiB handoff cookie limit so an oversized jar drops only the
+  // session rather than causing the entire handoff request to be rejected.
+  if (new TextEncoder().encode(cookieHeader).length > 32 * 1024) return null;
+  return { cookie: cookieHeader, referer, userAgent: navigator.userAgent, expiresAt };
 }
 
 function validCookie({ name, value }) {
@@ -88,12 +96,8 @@ export function saveWebsiteSessionSnapshot(handoffId, session) {
   return chrome.storage.session.set({ [snapshotPrefix + handoffId]: session });
 }
 
-export async function readWebsiteSessionSnapshot(handoffId) {
-  const key = snapshotPrefix + handoffId;
-  const { [key]: session } = await chrome.storage.session.get(key);
-  if (session && session.expiresAt > Math.floor(Date.now() / 1000)) return session;
-  await chrome.storage.session.remove(key);
-  return null;
+export function readWebsiteSessionSnapshot(handoffId) {
+  return readSessionEntry(snapshotPrefix, handoffId, (session) => session.expiresAt > Math.floor(Date.now() / 1000));
 }
 
 export function removeWebsiteSessionSnapshot(handoffId) {

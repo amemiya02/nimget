@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -16,9 +17,24 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+func foldUnicodePath(s string) string {
+	// ASCII fast path avoids Unicode normalization and case-folding allocations.
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return strings.ToLower(s)
+	}
+	return norm.NFC.String(cases.Fold().String(s))
+}
+
 func magnetDirectoryEntries(manifest magnet.Manifest) ([]download.MagnetEntry, error) {
 	var entries []download.MagnetEntry
-	known := make(map[string]download.MagnetEntry)
+	known := make(map[string]download.MagnetEntry, len(manifest.Files))
 	invalid := &download.MagnetError{Reason: download.FailureMagnetMetadataInvalid, Err: errors.New("torrent metadata contains unsafe or conflicting output paths")}
 	for _, file := range manifest.Files {
 		if file.Pad {
@@ -32,7 +48,7 @@ func magnetDirectoryEntries(manifest magnet.Manifest) ([]download.MagnetEntry, e
 				return nil, invalid
 			}
 			rel := strings.Join(file.Path[:i+1], "/")
-			key := norm.NFC.String(cases.Fold().String(rel))
+			key := foldUnicodePath(rel)
 			dir := i < len(file.Path)-1
 			if existing, ok := known[key]; ok {
 				if !dir || !existing.Directory || existing.Path != rel {
@@ -66,9 +82,8 @@ func confineMagnetEntries(destination string, entries []download.MagnetEntry) er
 	// The save directory is already checked and the validated manifest has
 	// no links or traversal. Check the paths the move would actually create.
 	// An occupant at the final leaf is foreign and handled by publication.
-	for _, dir := range autostartDirs() {
-		resolved, err := resolveExisting(dir)
-		if err != nil || (!samePath(destination, resolved) && !within(destination, resolved)) {
+	for _, resolved := range resolvedAutostartDirs() {
+		if !samePath(destination, resolved) && !within(destination, resolved) {
 			continue
 		}
 		for _, entry := range entries {
@@ -81,58 +96,125 @@ func confineMagnetEntries(destination string, entries []download.MagnetEntry) er
 	return nil
 }
 
+// magnetTree owns rooted access to a multi-file torrent directory and caches
+// verified subdirectory *os.Root handles (Winner 4A) so repeated opens avoid
+// re-opening every ancestor directory from the root.
 type magnetTree struct {
 	root    *os.Root
 	entries map[string]download.MagnetEntry
+	mu      sync.Mutex
+	dirs    map[string]*os.Root
 }
 
-func newMagnetTree(root *os.Root, entries []download.MagnetEntry) magnetTree {
-	tree := magnetTree{root: root, entries: make(map[string]download.MagnetEntry, len(entries))}
+func newMagnetTree(root *os.Root, entries []download.MagnetEntry) *magnetTree {
+	tree := &magnetTree{
+		root:    root,
+		entries: make(map[string]download.MagnetEntry, len(entries)),
+		dirs:    map[string]*os.Root{"": root},
+	}
 	for _, entry := range entries {
 		tree.entries[entry.Path] = entry
 	}
 	return tree
 }
 
-// visit pins each ancestor while opening its child relative to its handle.
-// Every ancestor must be a real directory with its recorded identity.
-func (t magnetTree) visit(rel string, fn func(*os.Root, string) error) error {
-	parent, leaf := path.Split(rel)
-	if parent == "" {
-		return fn(t.root, leaf)
+// Close closes all cached subdirectory handles and the tree root.
+func (t *magnetTree) Close() error {
+	t.mu.Lock()
+	var errs []error
+	for k, r := range t.dirs {
+		if k != "" {
+			errs = append(errs, r.Close())
+		}
 	}
-	return t.withDirectory(strings.TrimSuffix(parent, "/"), func(root *os.Root) error {
-		return fn(root, leaf)
-	})
+	clear(t.dirs)
+	root := t.root
+	t.root = nil
+	t.mu.Unlock()
+	if root != nil {
+		errs = append(errs, root.Close())
+	}
+	return errors.Join(errs...)
 }
 
-func (t magnetTree) withDirectory(rel string, fn func(*os.Root) error) error {
+// evictDir closes a cached subdirectory handle before removing the directory.
+func (t *magnetTree) evictDir(rel string) {
+	if rel == "" {
+		return
+	}
+	t.mu.Lock()
+	r := t.dirs[rel]
+	delete(t.dirs, rel)
+	t.mu.Unlock()
+	if r != nil {
+		_ = r.Close()
+	}
+}
+
+func (t *magnetTree) dirRoot(rel string) (*os.Root, error) {
+	t.mu.Lock()
+	if r, ok := t.dirs[rel]; ok {
+		t.mu.Unlock()
+		return r, nil
+	}
+	t.mu.Unlock()
+
 	entry := t.entries[rel]
 	if !entry.Directory || entry.ID == "" {
-		return errors.New("download directory ownership is unavailable")
+		return nil, errors.New("download directory ownership is unavailable")
 	}
-	return t.visit(rel, func(parent *os.Root, leaf string) error {
-		child, actual, err := partialfile.OpenRootedDirectory(parent, leaf)
-		if err != nil {
-			return err
-		}
-		defer child.Close()
-		if actual.ID != entry.ID {
-			return errors.New("an owned download directory was replaced")
-		}
-		return fn(child)
-	})
+	parentRel, leaf := path.Split(rel)
+	parentRel = strings.TrimSuffix(parentRel, "/")
+	parent, err := t.dirRoot(parentRel)
+	if err != nil {
+		return nil, err
+	}
+	child, actual, err := partialfile.OpenRootedDirectory(parent, leaf)
+	if err != nil {
+		return nil, err
+	}
+	if actual.ID != entry.ID {
+		_ = child.Close()
+		return nil, errors.New("an owned download directory was replaced")
+	}
+	t.mu.Lock()
+	if t.root == nil {
+		t.mu.Unlock()
+		_ = child.Close()
+		return nil, os.ErrClosed
+	}
+	if existing, ok := t.dirs[rel]; ok {
+		t.mu.Unlock()
+		_ = child.Close()
+		return existing, nil
+	}
+	t.dirs[rel] = child
+	t.mu.Unlock()
+	return child, nil
 }
 
-func (t magnetTree) openFile(rel string, writable bool) (file *os.File, err error) {
-	err = t.visit(rel, func(parent *os.Root, leaf string) error {
-		file, err = t.openLeaf(parent, leaf, t.entries[rel], writable)
+// visit pins each ancestor while opening its child relative to its verified handle.
+func (t *magnetTree) visit(rel string, fn func(*os.Root, string) error) error {
+	parent, leaf := path.Split(rel)
+	parent = strings.TrimSuffix(parent, "/")
+	root, err := t.dirRoot(parent)
+	if err != nil {
 		return err
-	})
-	return file, err
+	}
+	return fn(root, leaf)
 }
 
-func (t magnetTree) openLeaf(parent *os.Root, leaf string, entry download.MagnetEntry, writable bool) (*os.File, error) {
+func (t *magnetTree) openFile(rel string, writable bool) (*os.File, error) {
+	parent, leaf := path.Split(rel)
+	parent = strings.TrimSuffix(parent, "/")
+	root, err := t.dirRoot(parent)
+	if err != nil {
+		return nil, err
+	}
+	return t.openLeaf(root, leaf, t.entries[rel], writable)
+}
+
+func (t *magnetTree) openLeaf(parent *os.Root, leaf string, entry download.MagnetEntry, writable bool) (*os.File, error) {
 	file, actual, err := partialfile.OpenRooted(parent, leaf, writable, false)
 	if err != nil {
 		return nil, err
@@ -144,7 +226,7 @@ func (t magnetTree) openLeaf(parent *os.Root, leaf string, entry download.Magnet
 	return file, nil
 }
 
-func (t magnetTree) create(entries []download.MagnetEntry) error {
+func (t *magnetTree) create(entries []download.MagnetEntry) error {
 	roots := map[string]*os.Root{"": t.root}
 	opened := make([]*os.Root, 0)
 	defer func() {
@@ -194,9 +276,12 @@ func (t magnetTree) create(entries []download.MagnetEntry) error {
 	return partialfile.SyncRoot(t.root)
 }
 
-func (t magnetTree) sync(entries []download.MagnetEntry, files bool) error {
+func (t *magnetTree) sync(entries []download.MagnetEntry) error {
 	byParent := make(map[string][]download.MagnetEntry)
 	for _, entry := range entries {
+		if !entry.Directory {
+			continue
+		}
 		parentKey, _ := path.Split(entry.Path)
 		parentKey = strings.TrimSuffix(parentKey, "/")
 		byParent[parentKey] = append(byParent[parentKey], entry)
@@ -205,31 +290,21 @@ func (t magnetTree) sync(entries []download.MagnetEntry, files bool) error {
 	walk = func(root *os.Root, dirKey string) error {
 		for _, entry := range byParent[dirKey] {
 			_, leaf := path.Split(entry.Path)
-			if entry.Directory {
-				if entry.ID == "" {
-					return errors.New("download directory ownership is unavailable")
-				}
-				child, actual, err := partialfile.OpenRootedDirectory(root, leaf)
-				if err != nil {
-					return err
-				}
-				if actual.ID != entry.ID {
-					_ = child.Close()
-					return errors.New("an owned download directory was replaced")
-				}
-				err = walk(child, entry.Path)
+			if entry.ID == "" {
+				return errors.New("download directory ownership is unavailable")
+			}
+			child, actual, err := partialfile.OpenRootedDirectory(root, leaf)
+			if err != nil {
+				return err
+			}
+			if actual.ID != entry.ID {
 				_ = child.Close()
-				if err != nil {
-					return err
-				}
-			} else if files {
-				file, err := t.openLeaf(root, leaf, entry, true)
-				if err != nil {
-					return err
-				}
-				if err := errors.Join(file.Sync(), file.Close()); err != nil {
-					return err
-				}
+				return errors.New("an owned download directory was replaced")
+			}
+			err = walk(child, entry.Path)
+			_ = child.Close()
+			if err != nil {
+				return err
 			}
 		}
 		return partialfile.SyncRoot(root)

@@ -7,7 +7,7 @@ import { Desktop, ProxyMode, Settings, SpeedRule, State, message } from "./api";
 import { parseSpeed, speedText } from "./format";
 import { useI18n } from "./i18n";
 import { Modal, Segmented, Switch } from "./ui";
-import { applyTheme, loadTheme, saveTheme, type Theme } from "./theme";
+import { applyDensity, applyTheme, loadDensity, loadTheme, saveDensity, saveTheme, type Density, type Theme } from "./theme";
 
 type Props = {
   state: State;
@@ -17,6 +17,7 @@ type Props = {
   onDownloadUpdate: (version: string) => Promise<void>;
   onClose: () => void;
   onSaved: () => void;
+  focusFallback?: () => void;
 };
 type Tab = "general" | "downloads" | "schedule" | "network" | "browser" | "advanced";
 
@@ -42,7 +43,7 @@ function Row({ label, hint, inputId, children }: { label: ReactNode; hint?: Reac
   );
 }
 
-export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, queuingUpdate, onDownloadUpdate, onClose, onSaved }: Props) {
+export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, queuingUpdate, onDownloadUpdate, onClose, onSaved, focusFallback }: Props) {
   const { t, setLang } = useI18n();
   const [tab, setTab] = useState<Tab>("general");
   const [s, setS] = useState<Settings | null>(null);
@@ -56,6 +57,7 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
   const [siteValidation, setSiteValidation] = useState(0);
   const [autostart, setAutostart] = useState(state.autostart);
   const [theme, setTheme] = useState<Theme>(loadTheme);
+  const [density, setDensity] = useState<Density>(loadDensity);
   const [whenDone, setWhenDone] = useState("");
   const [initialWhenDone, setInitialWhenDone] = useState("");
   const [error, setError] = useState("");
@@ -113,6 +115,8 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
       if (autostart !== state.autostart) await Desktop.SetAutostart(autostart);
       saveTheme(theme);
       applyTheme(theme);
+      saveDensity(density);
+      applyDensity(density);
       setLang(saved.desktop.language ?? "");
       onSaved();
       onClose();
@@ -140,7 +144,7 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
 
   if (!s) {
     return (
-      <Modal icon={SettingsIcon} title={t("settings.title")} size="wide" onClose={onClose} footer={footer}>
+      <Modal icon={SettingsIcon} title={t("settings.title")} size="wide" onClose={onClose} focusFallback={focusFallback} footer={footer}>
         <p className="muted">{error ? "" : t("common.loading")}</p>
       </Modal>
     );
@@ -153,7 +157,7 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
   const rule = (i: number, patch: Partial<(typeof rules)[number]>) => setRules(rules.map((x, j) => (j === i ? { ...x, ...patch } : x)));
 
   return (
-    <Modal icon={SettingsIcon} title={t("settings.title")} size="wide" onClose={onClose} footer={footer}>
+    <Modal icon={SettingsIcon} title={t("settings.title")} size="wide" onClose={onClose} focusFallback={focusFallback} footer={footer}>
       <div className="settings">
         <nav className="settings-nav">
           {tabs.map((x) => (
@@ -184,6 +188,16 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
                     { value: "system", label: t("settings.themeSystem"), icon: Monitor },
                     { value: "light", label: t("settings.themeLight"), icon: Sun },
                     { value: "dark", label: t("settings.themeDark"), icon: Moon },
+                  ]}
+                />
+              </Row>
+              <Row label={t("settings.density")}>
+                <Segmented
+                  value={density}
+                  onChange={setDensity}
+                  options={[
+                    { value: "comfortable", label: t("settings.densityComfortable") },
+                    { value: "compact", label: t("settings.densityCompact") },
                   ]}
                 />
               </Row>

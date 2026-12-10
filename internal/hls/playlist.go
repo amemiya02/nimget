@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -77,7 +78,7 @@ func parsePlaylist(body []byte, base *url.URL) (variant string, items []item, er
 			return "", nil, fmt.Errorf("%w: I-frame-only playlists", ErrUnsupported)
 		case tag == "#EXTINF":
 			dur, _, _ := strings.Cut(value, ",")
-			if d, err := strconv.ParseFloat(strings.TrimSpace(dur), 64); err != nil || d < 0 {
+			if d, err := strconv.ParseFloat(strings.TrimSpace(dur), 64); err != nil || math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
 				return "", nil, errorf("malformed EXTINF")
 			}
 			sawInf = true
@@ -133,12 +134,21 @@ func parsePlaylist(body []byte, base *url.URL) (variant string, items []item, er
 					if prev.URI != it.URI || prev.Len < 0 {
 						return "", nil, errorf("EXT-X-BYTERANGE without offset must follow a sub-range of the same resource")
 					}
+					if prev.Off > math.MaxInt64-prev.Len {
+						return "", nil, errorf("EXT-X-BYTERANGE offset overflow")
+					}
 					it.Off = prev.Off + prev.Len
+				}
+				if it.Off > math.MaxInt64-(it.Len-1) {
+					return "", nil, errorf("EXT-X-BYTERANGE end overflow")
 				}
 			}
 			if key != nil {
 				it.KeyURI, it.IV = key.uri, key.iv
 				if it.IV == nil {
+					if segN > math.MaxInt64-mediaSeq {
+						return "", nil, errorf("EXT-X-MEDIA-SEQUENCE overflow")
+					}
 					it.IV = seqIV(mediaSeq + segN)
 				}
 			}
@@ -265,7 +275,10 @@ func parseByteRange(s string) (n, o int64, ok bool) {
 		return n, -1, true
 	}
 	o, err = strconv.ParseInt(offS, 10, 64)
-	return n, o, err == nil && o >= 0
+	if err != nil || o < 0 || o > math.MaxInt64-(n-1) {
+		return 0, 0, false
+	}
+	return n, o, true
 }
 
 func parseIV(s string) ([]byte, error) {
@@ -292,8 +305,11 @@ func resolutionArea(s string) int64 {
 	w, h, _ := strings.Cut(s, "x")
 	wi, err1 := strconv.ParseInt(w, 10, 64)
 	hi, err2 := strconv.ParseInt(h, 10, 64)
-	if err1 != nil || err2 != nil {
+	if err1 != nil || err2 != nil || wi <= 0 || hi <= 0 {
 		return 0
+	}
+	if wi > math.MaxInt64/hi {
+		return math.MaxInt64
 	}
 	return wi * hi
 }

@@ -163,11 +163,7 @@ func (d *Desktop) manager() (*manager.Manager, error) {
 }
 
 func (d *Desktop) List() ([]download.Item, error) {
-	m, err := d.manager()
-	if err != nil {
-		return nil, err
-	}
-	return m.List(context.Background())
+	return withManager(d, func(m *manager.Manager) ([]download.Item, error) { return m.List(context.Background()) })
 }
 
 // QueueSnapshot pairs a desktop list with the download event sequence.
@@ -177,12 +173,10 @@ type QueueSnapshot struct {
 }
 
 func (d *Desktop) QueueSnapshot() (QueueSnapshot, error) {
-	m, err := d.manager()
-	if err != nil {
-		return QueueSnapshot{}, err
-	}
-	items, sequence, err := m.ListSnapshot(context.Background())
-	return QueueSnapshot{Items: items, Sequence: sequence}, err
+	return withManager(d, func(m *manager.Manager) (QueueSnapshot, error) {
+		items, sequence, err := m.ListSnapshot(context.Background())
+		return QueueSnapshot{Items: items, Sequence: sequence}, err
+	})
 }
 
 func (d *Desktop) Add(req download.Request) (download.Item, error) {
@@ -224,23 +218,27 @@ func (d *Desktop) Delete(id string, removeFiles bool) error {
 }
 
 func (d *Desktop) ApplyTaskAction(action download.TaskAction, ids []string) ([]download.TaskActionResult, error) {
-	m, err := d.manager()
-	if err != nil {
-		return nil, err
-	}
-	return m.ApplyTaskAction(context.Background(), action, ids)
+	return withManager(d, func(m *manager.Manager) ([]download.TaskActionResult, error) {
+		return m.ApplyTaskAction(context.Background(), action, ids)
+	})
 }
 
 func (d *Desktop) Update(id string, patch download.Patch) error {
 	return d.do(func(m *manager.Manager) error { return m.Update(context.Background(), id, patch) })
 }
 
-func (d *Desktop) do(fn func(*manager.Manager) error) error {
+func withManager[T any](d *Desktop, fn func(*manager.Manager) (T, error)) (T, error) {
 	m, err := d.manager()
 	if err != nil {
-		return err
+		var zero T
+		return zero, err
 	}
 	return fn(m)
+}
+
+func (d *Desktop) do(fn func(*manager.Manager) error) error {
+	_, err := withManager(d, func(m *manager.Manager) (struct{}, error) { return struct{}{}, fn(m) })
+	return err
 }
 
 // PauseAll pauses every queued or running download.
@@ -260,46 +258,38 @@ func (d *Desktop) ResumeAll() error {
 }
 
 func (d *Desktop) eachByStatus(statuses []download.Status, fn func(*manager.Manager, download.Item) error) error {
-	m, err := d.manager()
-	if err != nil {
-		return err
-	}
-	items, err := m.ListByStatus(context.Background(), statuses...)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, item := range items {
-		errs = append(errs, fn(m, item))
-	}
-	return errors.Join(errs...)
+	return d.do(func(m *manager.Manager) error {
+		items, err := m.ListByStatus(context.Background(), statuses...)
+		if err != nil {
+			return err
+		}
+		var errs []error
+		for _, item := range items {
+			errs = append(errs, fn(m, item))
+		}
+		return errors.Join(errs...)
+	})
 }
 
 func (d *Desktop) Settings() (settings.Settings, error) {
-	m, err := d.manager()
-	if err != nil {
-		return settings.Settings{}, err
-	}
-	return m.Settings().Masked(), nil
+	return withManager(d, func(m *manager.Manager) (settings.Settings, error) { return m.Settings().Masked(), nil })
 }
 
 func (d *Desktop) SaveSettings(s settings.Settings) (settings.Settings, error) {
-	m, err := d.manager()
-	if err != nil {
-		return settings.Settings{}, err
-	}
-	wasChecking := m.Settings().Desktop.CheckUpdates
-	if err := m.UpdateSettings(context.Background(), s); err != nil {
-		return settings.Settings{}, err
-	}
-	saved := m.Settings().Masked()
-	if d.updates != nil && !wasChecking && saved.Desktop.CheckUpdates {
-		select {
-		case d.updates.wake <- struct{}{}:
-		default:
+	return withManager(d, func(m *manager.Manager) (settings.Settings, error) {
+		wasChecking := m.Settings().Desktop.CheckUpdates
+		if err := m.UpdateSettings(context.Background(), s); err != nil {
+			return settings.Settings{}, err
 		}
-	}
-	return saved, nil
+		saved := m.Settings().Masked()
+		if d.updates != nil && !wasChecking && saved.Desktop.CheckUpdates {
+			select {
+			case d.updates.wake <- struct{}{}:
+			default:
+			}
+		}
+		return saved, nil
+	})
 }
 
 // SetAutostart registers or removes the app as a login item.
@@ -341,20 +331,18 @@ func (d *Desktop) Restart(id string) error {
 
 // PickDirectory asks for a folder and allows downloads into it.
 func (d *Desktop) PickDirectory() (string, error) {
-	m, err := d.manager()
-	if err != nil {
-		return "", err
-	}
-	dir, err := d.app.Dialog.OpenFile().
-		SetTitle(d.tr("Choose a download folder")).
-		CanChooseDirectories(true).
-		CanChooseFiles(false).
-		CanCreateDirectories(true).
-		PromptForSingleSelection()
-	if err != nil || dir == "" {
-		return "", err
-	}
-	return dir, m.AddExtraRoot(context.Background(), dir)
+	return withManager(d, func(m *manager.Manager) (string, error) {
+		dir, err := d.app.Dialog.OpenFile().
+			SetTitle(d.tr("Choose a download folder")).
+			CanChooseDirectories(true).
+			CanChooseFiles(false).
+			CanCreateDirectories(true).
+			PromptForSingleSelection()
+		if err != nil || dir == "" {
+			return "", err
+		}
+		return dir, m.AddExtraRoot(context.Background(), dir)
+	})
 }
 
 // Open opens a completed file or directory.

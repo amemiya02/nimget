@@ -27,7 +27,7 @@ func (e *Engine) downloadHLS(ctx context.Context, rawURL, dest string, onProgres
 		}
 	}
 	headers := e.cfg.Headers.Clone()
-	for _, name := range []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+	for _, name := range engineOwnedHeaders {
 		headers.Del(name)
 	}
 	limiters := make([]hls.Limiter, len(e.cfg.Limiters))

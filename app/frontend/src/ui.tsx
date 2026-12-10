@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
 import { X, type LucideIcon } from "lucide-react";
 import { useI18n } from "./i18n";
 
@@ -84,10 +84,10 @@ export function Modal({
   );
 }
 
-export type MenuEntry = { icon?: LucideIcon; label: string; onSelect: () => void; checked?: boolean; danger?: boolean } | "separator";
+export type MenuEntry = { icon?: LucideIcon; label: string; onSelect: () => void; danger?: boolean };
 
 /** Menu is a button that opens a list of actions below it. */
-export function Menu({ trigger, entries, align = "right" }: { trigger: (open: boolean) => ReactNode; entries: MenuEntry[]; align?: "left" | "right" }) {
+export function Menu({ trigger, entries }: { trigger: (open: boolean) => ReactNode; entries: MenuEntry[] }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -105,28 +105,81 @@ export function Menu({ trigger, entries, align = "right" }: { trigger: (open: bo
     <div className="menu-anchor" ref={ref} onClick={() => setOpen(!open)}>
       {trigger(open)}
       {open && (
-        <div className={`menu ${align}`} role="menu" onClick={(e) => e.stopPropagation()}>
-          {entries.map((e, i) =>
-            e === "separator" ? (
-              <div key={i} className="menu-sep" />
-            ) : (
-              <button
-                key={i}
-                role="menuitem"
-                className={`menu-item ${e.danger ? "destructive" : ""} ${e.checked ? "checked" : ""}`}
-                onClick={() => {
-                  setOpen(false);
-                  e.onSelect();
-                }}
-              >
-                {e.icon ? <e.icon size={15} /> : <span className="menu-gap" />}
-                <span className="grow">{e.label}</span>
-                {e.checked && <span className="menu-dot" />}
-              </button>
-            ),
-          )}
+        <div className="menu right" role="menu" onClick={(e) => e.stopPropagation()}>
+          {entries.map((e, i) => (
+            <button
+              key={i}
+              role="menuitem"
+              className={`menu-item ${e.danger ? "destructive" : ""}`}
+              onClick={() => {
+                setOpen(false);
+                e.onSelect();
+              }}
+            >
+              {e.icon && <e.icon size={15} />}
+              <span className="grow">{e.label}</span>
+            </button>
+          ))}
         </div>
       )}
+    </div>
+  );
+}
+
+export function ConfirmModal({
+  icon,
+  tone = "warn",
+  title,
+  body,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+  focusFallback,
+}: {
+  icon: LucideIcon;
+  tone?: "accent" | "danger" | "warn" | "success";
+  title: string;
+  body: string;
+  confirmLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+  focusFallback?: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <Modal
+      icon={icon}
+      tone={tone}
+      size="small"
+      title={title}
+      onClose={onCancel}
+      focusFallback={focusFallback}
+      footer={
+        <>
+          <button type="button" data-initial-focus onClick={onCancel}>{t("common.cancel")}</button>
+          <button type="button" className="primary" onClick={onConfirm}>{confirmLabel}</button>
+        </>
+      }
+    >
+      <p>{body}</p>
+    </Modal>
+  );
+}
+
+export function InputField({ id, label, hint, error, describedBy, ...input }: InputHTMLAttributes<HTMLInputElement> & {
+  id: string;
+  label: string;
+  hint?: string;
+  error?: string;
+  describedBy?: string;
+}) {
+  const description = [hint && `${id}-hint`, error && `${id}-error`, describedBy].filter(Boolean).join(" ");
+  return (
+    <div className="field">
+      <label className="field-label" htmlFor={id}>{label}</label>
+      <input {...input} id={id} aria-invalid={input["aria-invalid"] ?? !!error} aria-describedby={description || undefined} />
+      {hint && <span className="hint" id={`${id}-hint`}>{hint}</span>}
+      {error && <span className="form-error" id={`${id}-error`}>{error}</span>}
     </div>
   );
 }

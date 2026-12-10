@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/amemiya02/nimget/internal/transfer"
 	"github.com/anacrolix/torrent/merkle"
 	"github.com/anacrolix/torrent/metainfo"
 )
@@ -24,8 +25,8 @@ func (m Manifest) VerifyDirectory(ctx context.Context, seal func(PayloadFile, fu
 	if m.info.HasV1() {
 		v1 = &v1PieceVerifier{info: m.info, hash: sha1.New()}
 	}
-	bufPtr := verifyBufPool.Get().(*[]byte)
-	defer verifyBufPool.Put(bufPtr)
+	bufPtr := transfer.GetBuffer()
+	defer transfer.PutBuffer(bufPtr)
 	buf := *bufPtr
 	var v1Offset int64
 	fillV1 := func(end int64) error {

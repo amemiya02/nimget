@@ -25,7 +25,7 @@ func (s *SQLite) UpdateMagnetOwnership(ctx context.Context, owner download.Item,
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.destVersion.Add(1)
+	s.noteWrite(true)
 	return nil
 }
 
@@ -38,7 +38,11 @@ func (s *SQLite) UpdateMagnetTrackers(ctx context.Context, id string, trackers [
 	if err != nil {
 		return fmt.Errorf("update magnet tracker hints for %s: %w", id, err)
 	}
-	return affected(result, id)
+	if err := affected(result, id); err != nil {
+		return err
+	}
+	s.noteWrite(false)
+	return nil
 }
 
 type magnetState struct {
@@ -58,11 +62,7 @@ func (s *SQLite) encodeMagnetTrackers(source *download.Magnet) (string, error) {
 	if source == nil || len(source.Trackers) == 0 {
 		return "", nil
 	}
-	trackers, err := json.Marshal(source.Trackers)
-	if err != nil {
-		return "", err
-	}
-	return s.seal(string(trackers))
+	return s.sealJSON(source.Trackers)
 }
 
 func (s *SQLite) decodeMagnet(state, trackers string) (magnetState, error) {
@@ -73,14 +73,12 @@ func (s *SQLite) decodeMagnet(state, trackers string) (magnetState, error) {
 	if err := json.Unmarshal([]byte(state), &source); err != nil {
 		return magnetState{}, fmt.Errorf("read magnet state: %w", err)
 	}
-	plain, err := s.open(trackers)
-	if err != nil {
+	if decoded, ok, err := openJSON[[]string](s, trackers, func(err error) error {
+		return fmt.Errorf("read magnet tracker hints: %w", err)
+	}); err != nil {
 		return magnetState{}, err
-	}
-	if plain != "" {
-		if err := json.Unmarshal([]byte(plain), &source.Trackers); err != nil {
-			return magnetState{}, fmt.Errorf("read magnet tracker hints: %w", err)
-		}
+	} else if ok {
+		source.Trackers = decoded
 	}
 	return source, nil
 }
@@ -104,6 +102,6 @@ func (s *SQLite) UpdateMagnetCheckpoint(ctx context.Context, item download.Item)
 	if err := s.update(ctx, conn, item, nil, nil, metadata); err != nil {
 		return err
 	}
-	s.destVersion.Add(1)
+	s.noteWrite(true)
 	return nil
 }

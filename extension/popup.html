@@ -10,9 +10,15 @@
 </head>
 <body>
   <main>
-    <h1>NimGet</h1>
-    <div role="status">
-      <p id="status"></p>
+    <header class="popup-head">
+      <img class="popup-logo" src="icons/icon-48.png" alt="">
+      <h1>NimGet</h1>
+    </header>
+    <div id="status-card" class="status-card" role="status" data-state="checking">
+      <div class="status-row">
+        <span class="status-dot" aria-hidden="true"></span>
+        <p id="status"></p>
+      </div>
       <p id="details"></p>
     </div>
     <div id="confirmation" hidden>
@@ -20,26 +26,36 @@
       <p id="code-label"></p>
       <output id="code" aria-labelledby="code-label"></output>
     </div>
-    <button type="button" id="pair" hidden></button>
-    <button type="button" id="open-desktop" hidden></button>
+    <div class="popup-actions">
+      <button type="button" id="pair" hidden></button>
+      <button type="button" id="open-desktop" hidden></button>
+    </div>
     <p id="handoff-result" class="handoff-result" role="status"></p>
     <ul id="handoff-retries" hidden></ul>
     <details id="capture-settings-panel">
       <summary id="capture-settings-title"></summary>
       <form id="capture-settings" aria-labelledby="capture-settings-title">
-        <p class="capture-check">
-          <input type="checkbox" id="capture-enabled" name="enabled" aria-describedby="capture-help">
-          <label id="capture-enabled-label" for="capture-enabled"></label>
-        </p>
-        <p id="capture-help" class="capture-help"></p>
-        <label id="capture-sites-label" for="capture-sites"></label>
-        <p id="capture-sites-help" class="capture-help"></p>
-        <textarea id="capture-sites" name="sites" rows="2" maxlength="2048" spellcheck="false" autocapitalize="none" aria-describedby="capture-sites-help"></textarea>
-        <label id="capture-types-label" for="capture-types"></label>
-        <p id="capture-types-help" class="capture-help"></p>
-        <textarea id="capture-types" name="types" rows="2" maxlength="1024" spellcheck="false" autocapitalize="none" aria-describedby="capture-types-help"></textarea>
-        <button id="capture-save" type="submit" disabled></button>
-        <p id="capture-settings-result" class="handoff-result" role="status"></p>
+        <div class="capture-switch-row">
+          <div class="capture-switch-copy">
+            <label id="capture-enabled-label" for="capture-enabled"></label>
+            <p id="capture-help" class="capture-help"></p>
+          </div>
+          <input type="checkbox" class="switch" id="capture-enabled" name="enabled" aria-describedby="capture-help">
+        </div>
+        <div class="capture-field">
+          <label id="capture-sites-label" for="capture-sites"></label>
+          <p id="capture-sites-help" class="capture-help"></p>
+          <textarea id="capture-sites" name="sites" rows="2" maxlength="2048" spellcheck="false" autocapitalize="none" aria-describedby="capture-sites-help"></textarea>
+        </div>
+        <div class="capture-field">
+          <label id="capture-types-label" for="capture-types"></label>
+          <p id="capture-types-help" class="capture-help"></p>
+          <textarea id="capture-types" name="types" rows="2" maxlength="1024" spellcheck="false" autocapitalize="none" aria-describedby="capture-types-help"></textarea>
+        </div>
+        <div class="capture-foot">
+          <button id="capture-save" type="submit" disabled></button>
+          <p id="capture-settings-result" class="handoff-result" role="status"></p>
+        </div>
       </form>
     </details>
     <p id="capture-result" class="handoff-result" role="status"></p>

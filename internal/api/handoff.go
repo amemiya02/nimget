@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -94,12 +93,7 @@ func (h *Handler) lookupExtensionHandoff(w http.ResponseWriter, r *http.Request)
 }
 
 func decodeHandoff(w http.ResponseWriter, r *http.Request, input any, id *string) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(input); err != nil {
-		// JSON errors can contain unknown field names from the request. Never
-		// quote the input of an endpoint that receives embedded credentials.
-		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "Invalid handoff request body")
+	if !decodeJSON(w, r, input, true) {
 		return false
 	}
 	if !handoffIDPattern.MatchString(*id) {

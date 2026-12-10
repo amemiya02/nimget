@@ -88,7 +88,7 @@ func (m *Manager) addMagnet(ctx context.Context, req download.Request) (download
 	if err := m.repo.Create(ctx, item); err != nil {
 		return download.Item{}, err
 	}
-	m.noteDestinationLocked(item.ID, item.Destination)
+	m.noteItemLocked(item)
 	m.log.Info("magnet download added", "id", id)
 	m.publish(download.EventUpdated, item)
 	m.signal()
@@ -110,11 +110,7 @@ func (m *Manager) startMagnet(ctx context.Context, item download.Item, s setting
 		}
 		item.Phase = download.PhaseProxyBlocked
 		item.UpdatedAt = now.UTC()
-		if err := m.repo.Update(ctx, item); err != nil {
-			return err
-		}
-		m.publish(download.EventUpdated, item)
-		return nil
+		return m.saveAndPublishLocked(ctx, item)
 	}
 	item.Status, item.Phase = download.StatusRunning, download.PhaseMetadata
 	item.UpdatedAt = now.UTC()
@@ -123,6 +119,7 @@ func (m *Manager) startMagnet(ctx context.Context, item download.Item, s setting
 	if err := m.repo.Update(ctx, item); err != nil {
 		return err
 	}
+	m.noteItemLocked(item)
 	delete(m.retryAt, item.ID)
 	workCtx, cancel := context.WithCancel(ctx)
 	j := &job{cancel: cancel, item: item, checkpointDone: make(chan struct{})}
@@ -261,7 +258,7 @@ func (m *Manager) prepareMagnet(ctx context.Context, j *job, name string, manife
 		root.Close()
 		return nil, nil, download.MagnetObject{}, err
 	}
-	m.noteDestinationLocked(item.ID, item.Destination)
+	m.noteItemLocked(item)
 	source.Metadata = nil
 	j.item = item
 	j.total.Store(manifest.Total)
@@ -336,9 +333,7 @@ func (m *Manager) reserveMagnetDestination(ctx context.Context, id, dir, name st
 	if view.dirBlocked(dir, id) {
 		return "", download.ErrDestinationBusy
 	}
-	dest, err := freeName(dir, name, func(path string) bool {
-		return view.owner(path, id) != ""
-	})
+	dest, err := view.freeName(dir, name, id)
 	if err != nil {
 		return "", err
 	}
@@ -355,6 +350,7 @@ func (m *Manager) reportMagnet(ctx context.Context, j *job, phase download.Phase
 		item.Completed, item.Total = progress.Completed, progress.Total
 		item.UpdatedAt = m.opts.Now().UTC()
 		if err := m.repo.Update(ctx, item); err == nil {
+			m.noteItemLocked(item)
 			j.item = item
 			m.publish(download.EventUpdated, item)
 		} else if ctx.Err() == nil {

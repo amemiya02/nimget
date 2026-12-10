@@ -58,6 +58,7 @@ func (m *Manager) publishMagnet(ctx context.Context, j *job, root *os.Root, stag
 	if err := m.saveMagnetCheckpoint(ctx, item); err != nil {
 		return publicationError(err)
 	}
+	m.noteItemLocked(item)
 	j.item = item
 	m.publicationCheckpoint(download.MagnetPublicationRecorded, item)
 
@@ -124,14 +125,18 @@ func (m *Manager) checkMagnetRoot(item download.Item, root *os.Root, expected st
 	return nil
 }
 
+func (m *Manager) openMagnetRoot(dir string) (*os.Root, error) {
+	confined, err := m.confineMagnetDirectory(dir)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenRoot(confined)
+}
+
 // recoverMagnetPublication is called under the manager lock before a task
 // with a pending move can start network activity or be removed.
 func (m *Manager) recoverMagnetPublication(ctx context.Context, item *download.Item) error {
-	dir, err := m.confineMagnetDirectory(item.Directory)
-	if err != nil {
-		return publicationError(err)
-	}
-	root, err := os.OpenRoot(dir)
+	root, err := m.openMagnetRoot(item.Directory)
 	if err != nil {
 		return publicationError(err)
 	}
@@ -223,6 +228,17 @@ func inspectPublicationLeaf(root *os.Root, name string) (partialfile.Object, boo
 	return object, false, err
 }
 
+func verifyFileDigest(ctx context.Context, f *os.File, size int64, expectedDigest string) error {
+	digest, err := magnet.FileDigest(ctx, f, size)
+	if err != nil {
+		return err
+	}
+	if digest != expectedDigest {
+		return errors.New("the download file contents changed")
+	}
+	return nil
+}
+
 func verifyMagnetObject(ctx context.Context, root *os.Root, name string, expected *download.MagnetObject) error {
 	if expected.Directory {
 		return verifyMagnetDirectory(ctx, root, name, expected)
@@ -235,14 +251,7 @@ func verifyMagnetObject(ctx context.Context, root *os.Root, name string, expecte
 	if actual != stagedObject(expected) {
 		return errors.New("the download file was replaced")
 	}
-	digest, err := magnet.FileDigest(ctx, f, expected.Size)
-	if err != nil {
-		return err
-	}
-	if digest != expected.Digest {
-		return errors.New("the download file contents changed")
-	}
-	return nil
+	return verifyFileDigest(ctx, f, expected.Size, expected.Digest)
 }
 
 func (m *Manager) changePublicationReservation(ctx context.Context, item *download.Item, dir string) error {
@@ -256,7 +265,7 @@ func (m *Manager) changePublicationReservation(ctx context.Context, item *downlo
 	if err := m.saveMagnetCheckpoint(ctx, reserved); err != nil {
 		return err
 	}
-	m.noteDestinationLocked(reserved.ID, reserved.Destination)
+	m.noteItemLocked(reserved)
 	*item = reserved
 	return nil
 }
@@ -291,11 +300,7 @@ func (m *Manager) recordPublicationFailure(ctx context.Context, item download.It
 	item.Error = err.Error()
 	item.Failure = classifyFailure(err)
 	item.UpdatedAt = m.opts.Now().UTC()
-	if err := m.repo.Update(ctx, item); err != nil {
-		return err
-	}
-	m.publish(download.EventUpdated, item)
-	return nil
+	return m.saveAndPublishLocked(ctx, item)
 }
 
 func (m *Manager) publicationCheckpoint(step download.MagnetPublicationStep, item download.Item) {
@@ -343,11 +348,7 @@ func (m *Manager) removeMagnetFiles(ctx context.Context, item download.Item) err
 		return nil
 	}
 	remove := func() error {
-		dir, err := m.confineMagnetDirectory(item.Directory)
-		if err != nil {
-			return err
-		}
-		root, err := os.OpenRoot(dir)
+		root, err := m.openMagnetRoot(item.Directory)
 		if err != nil {
 			return err
 		}

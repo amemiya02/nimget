@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowDownToLine, ChevronRight, CircleAlert, Cookie, Folder, Layers, Link2, X } from "lucide-react";
 import { Desktop, Request, message } from "./api";
-import { baseName, joinPath, looksLikeCurl, looksLikeMagnet, looksLikeURL, parseSpeed } from "./format";
+import { baseName, joinPath, looksLikeCurl, looksLikeMagnet, looksLikeURL, parseOptionalConnections, parseSpeed } from "./format";
 import { useI18n } from "./i18n";
 import { Field, Modal, Segmented } from "./ui";
 
@@ -27,10 +27,11 @@ type Props = {
   onClose: (keepDraft: boolean) => void;
   onStartNew: () => void;
   onError: (err: unknown) => void;
+  focusFallback?: () => void;
 };
 
 /** AddDialog queues one download per URL line, or one from a cURL command. */
-export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, onClose, onStartNew, onError }: Props) {
+export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, onClose, onStartNew, onError, focusFallback }: Props) {
   const { t } = useI18n();
   const [text, setText] = useState(prefill?.text ?? "");
   const [headers, setHeaders] = useState<Record<string, string>>({});
@@ -131,9 +132,11 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
     try {
       function requestFor(url: string) {
         if (looksLikeMagnet(url)) return new Request({ url, priority, directory: directory || undefined });
+        const conns = parseOptionalConnections(connections);
+        if (conns === null) throw new Error(t("details.connectionsError"));
         const req = new Request({
           url, priority,
-          connections: connections ? parseInt(connections, 10) : 0,
+          connections: conns,
           speedLimit: parseSpeed(limit),
           checksum: checksum.trim(),
         });
@@ -187,6 +190,7 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
       icon={ArrowDownToLine}
       title={t("add.title")}
       onClose={close}
+      focusFallback={focusFallback}
       footer={
         <>
           {batch && !busy && (

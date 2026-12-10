@@ -221,11 +221,17 @@ func (s *Service) Wait() error {
 	return s.serveErr
 }
 
-// Close stops the API, waits for every runner to record its final state, and
-// then closes the store.
+// Close stops the API, waits for in-flight HTTP handlers and runners to record
+// their final state, and then closes the store.
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
-		s.closeErr = s.server.Close()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := s.server.Shutdown(shutdownCtx)
+		cancel()
+		if err != nil {
+			err = errors.Join(err, s.server.Close())
+		}
+		s.closeErr = err
 		if s.cancelRun != nil {
 			s.cancelRun()
 			<-s.runDone

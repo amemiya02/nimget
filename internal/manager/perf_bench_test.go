@@ -236,8 +236,41 @@ func BenchmarkMagnetTreeStageWriteAndCheck(b *testing.B) {
 		if err := tree.checkLayout(); err != nil {
 			b.Fatal(err)
 		}
-		tree.root.Close()
+		tree.Close()
 		_ = staged.Close()
 		root.Close()
+	}
+}
+
+func BenchmarkManagerHasPending2000(b *testing.B) {
+	mgr, _, _ := openSeededManager(b, 2000, 0)
+	ctx := context.Background()
+	_, _ = mgr.HasPending(ctx) // warm cache
+	b.ResetTimer()
+	for range b.N {
+		pending, err := mgr.HasPending(ctx)
+		if err != nil || pending {
+			b.Fatalf("pending=%v err=%v", pending, err)
+		}
+	}
+}
+
+func BenchmarkManagerApplyTaskActionBulk100(b *testing.B) {
+	mgr, _, _ := openSeededManager(b, 2000, 100)
+	ctx := context.Background()
+	ids := make([]string, 100)
+	for i := range 100 {
+		ids[i] = fmt.Sprintf("task-%05d", i)
+	}
+	b.ResetTimer()
+	for i := range b.N {
+		action := download.TaskActionPause
+		if i%2 == 1 {
+			action = download.TaskActionResume
+		}
+		res, err := mgr.ApplyTaskAction(ctx, action, ids)
+		if err != nil || len(res) != 100 {
+			b.Fatalf("err=%v len=%d", err, len(res))
+		}
 	}
 }
