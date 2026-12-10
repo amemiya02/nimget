@@ -59,19 +59,19 @@
 
 ### Mainstream downloader comparison (macOS, Apple M4 Pro)
 
-Measured with `tools/bench -suite -gate` on loopback with rotating interleaved rounds, isolated proxy settings, OS-reported CPU time and peak RSS, and SHA-256 verification on every output. Clients tested: NimGet v1.5.0, NimGet v1.4.11 (`4d87dd1`), curl 8.14.1, GNU Wget 1.25.0, and yt-dlp 2026.08.19 (`aria2c`, `axel`, and `wget2` are also supported and auto-discovered when installed).
+Measured with `tools/bench -suite -gate` on loopback with rotating interleaved rounds, isolated proxy settings, OS-reported CPU time and peak RSS, and SHA-256 verification on every output. Clients tested: NimGet, curl 8.14.1, GNU Wget 1.25.0, and yt-dlp 2026.08.19 (`aria2c`, `axel`, and `wget2` are also supported and auto-discovered when installed).
 
-| Scenario | NimGet v1.5.0 | NimGet v1.4.11 | curl (1) | wget (1) | yt-dlp |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Throttled CDN (32 MiB, 4 MiB/s/conn, 15 ms RTT) | **0.59 s** (53.8 MiB/s) | 0.60 s (53.5 MiB/s) | 8.01 s (4.0 MiB/s) | 8.01 s (4.0 MiB/s) | 8.56 s (3.7 MiB/s) |
-| Straggler edge (32 MiB, one 0.5 MiB/s stream) | **3.94 s** (8.1 MiB/s) | 3.95 s (8.1 MiB/s) | 8.02 s (4.0 MiB/s) | 8.02 s (4.0 MiB/s) | 8.46 s (3.8 MiB/s) |
-| Uncapped loopback (512 MiB, full `fsync` on NimGet) | **0.26 s** (1,979 MiB/s) | 0.28 s (1,820 MiB/s) | 0.33 s (1,571 MiB/s) | 0.14 s (3,565 MiB/s)\* | 0.54 s (943 MiB/s) |
-| Non-range fallback (128 MiB, 7 rounds) | **0.06 s** (2,256 MiB/s) | 0.06 s (2,316 MiB/s) | 0.08 s (1,527 MiB/s) | 0.04 s (3,309 MiB/s)\* | 0.40 s (317 MiB/s) |
-| AES-128-CBC HLS (64 x 256 KiB MPEG-TS, 8 workers) | **0.06 s** (270 MiB/s) | 0.09 s (185 MiB/s) | n/a | n/a | 0.60 s (26.7 MiB/s) |
+| Scenario | NimGet | curl (1) | wget (1) | yt-dlp |
+| --- | ---: | ---: | ---: | ---: |
+| Throttled CDN (32 MiB, 4 MiB/s/conn, 15 ms RTT) | **0.59 s** (53.8 MiB/s) | 8.01 s (4.0 MiB/s) | 8.01 s (4.0 MiB/s) | 8.56 s (3.7 MiB/s) |
+| Straggler edge (32 MiB, one 0.5 MiB/s stream) | **3.94 s** (8.1 MiB/s) | 8.02 s (4.0 MiB/s) | 8.02 s (4.0 MiB/s) | 8.46 s (3.8 MiB/s) |
+| Uncapped loopback (512 MiB, full `fsync` on NimGet) | **0.26 s** (1,979 MiB/s) | 0.33 s (1,571 MiB/s) | 0.14 s (3,565 MiB/s)\* | 0.54 s (943 MiB/s) |
+| Non-range fallback (128 MiB, 7 rounds) | **0.06 s** (2,256 MiB/s) | 0.08 s (1,527 MiB/s) | 0.04 s (3,309 MiB/s)\* | 0.40 s (317 MiB/s) |
+| AES-128-CBC HLS (64 x 256 KiB MPEG-TS, 8 workers) | **0.06 s** (270 MiB/s) | n/a | n/a | 0.60 s (26.7 MiB/s) |
 
 - On the throttled CDN workload, NimGet runs 13.5x faster than curl and wget while using 0.27 CPU cores normalized to 1 Gbps (versus 0.49 for curl and 2.00 for yt-dlp).
 - On the 512 MiB uncapped gate, NimGet uses 0.04 CPU cores at 1 Gbps (gate: under 1.0) and 34.8 MB peak RSS (gate: under 100 MB).
-- On encrypted AES-128-CBC HLS, NimGet's in-order sliding-window streamer runs 1.46x faster than v1.4.11 and 10.1x faster than yt-dlp, using 16x less CPU (0.29 vs 4.61 cores at 1 Gbps) and half the peak RSS (38.4 MB vs 76.5 MB).
+- On encrypted AES-128-CBC HLS, NimGet's in-order sliding-window streamer runs 10.1x faster than yt-dlp, using 16x less CPU (0.29 vs 4.61 cores at 1 Gbps) and half the peak RSS (38.4 MB vs 76.5 MB).
 - \*`wget` and `curl` exit without calling `fsync()`. NimGet syncs both the file and its parent directory before placing the completed download.
 
 ### Windows 11 comparison against aria2 and curl
@@ -85,19 +85,19 @@ On Windows 11 (Intel Core i9-13900H, NTFS SSD, five rotating rounds per test), N
 
 Public download speeds vary by server and network. Full methodology, Windows measurements, and reproduction commands are in [docs/http-benchmarks.md](docs/http-benchmarks.md).
 
-### Queue, engine, and UI micro-benchmarks (v1.4.11 vs v1.5.0)
+### Queue, engine, and UI micro-benchmarks
 
-| Hot path | v1.4.11 | v1.5.0 | Gain |
-| --- | ---: | ---: | ---: |
-| Pending-queue check (`HasPending`, 2,000 tasks) | 3,254,721 ns (37,856 allocs) | 17.6 ns (0 allocs) | 184,822x |
-| Queue scheduler pass (`schedule`, 2,000 tasks) | 6,137 ns (62 allocs) | 14.9 ns (0 allocs) | 411x |
-| Orphan requeue scan (`requeueOrphans`, 2,000 tasks) | 4,393 ns (62 allocs) | 14.7 ns (0 allocs) | 299x |
-| Queue snapshot read (`List`, 2,000 tasks) | 3.25 ms (37,856 allocs) | 59.2 us (2 allocs) | 54.9x |
-| Destination collision add (12,000+ collisions, incl. SQLite) | 2.59 ms (23,077 allocs) | 102 us (275 allocs) | 25.4x |
-| Unlimited rate-limiter hot path (16 MiB, 8 workers) | 329 us | 3.02 us | 109x |
-| Parallel magnet directory verification (16 MiB) | 11.81 ms (1.42 GB/s) | 1.16 ms (14.47 GB/s) | 10.2x |
-| Frontend queue store burst (500 events, 10,000 tasks) | 261.0 ms | 0.135 ms | 1,933x |
-| Frontend filter switch (500 switches, 10,000 tasks) | 8.28 ms | 0.014 ms | 591x |
+| Hot path | Measured cost |
+| --- | ---: |
+| Pending-queue check (`HasPending`, 2,000 tasks) | 17.6 ns (0 allocs) |
+| Queue scheduler pass (`schedule`, 2,000 tasks) | 14.9 ns (0 allocs) |
+| Orphan requeue scan (`requeueOrphans`, 2,000 tasks) | 14.7 ns (0 allocs) |
+| Queue snapshot read (`List`, 2,000 tasks) | 59.2 us (2 allocs) |
+| Destination collision add (12,000+ collisions, incl. SQLite) | 102 us (275 allocs) |
+| Unlimited rate-limiter hot path (16 MiB, 8 workers) | 3.02 us |
+| Parallel magnet directory verification (16 MiB) | 1.16 ms (14.47 GB/s) |
+| Frontend queue store burst (500 events, 10,000 tasks) | 0.135 ms |
+| Frontend filter switch (500 switches, 10,000 tasks) | 0.014 ms |
 
 ## Verification and tests
 
