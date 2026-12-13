@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/amemiya02/nimget/releases/latest"><img src="https://img.shields.io/badge/version-v1.5.0-0d7a6b" alt="版本 v1.5.0"></a>
+  <a href="https://github.com/amemiya02/nimget/releases/latest"><img src="https://img.shields.io/badge/version-v1.5.1-0d7a6b" alt="版本 v1.5.1"></a>
   <a href="https://github.com/amemiya02/nimget/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/amemiya02/nimget/ci.yml?branch=main&label=CI" alt="main 分支 CI 状态"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white" alt="Go 1.27+"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-555" alt="支持 Windows、macOS 和 Linux">
