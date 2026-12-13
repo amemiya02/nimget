@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">NimGet</title>
+  <rect x="52" y="52" width="920" height="920" rx="206" fill="#0D7A6B"/>
+  <g id="symbol" transform="translate(148 136) scale(2.9)">
+    <path fill="#FFFFFF" d="M 52 30 H 155 L 214 89 V 114 L 128 200 L 42 114 V 40 A 10 10 0 0 1 52 30 Z"/>
+    <path fill="#80E5D3" d="M 42 155 L 113 226 H 52 A 10 10 0 0 1 42 216 Z"/>
+    <path fill="#80E5D3" d="M 214 155 V 216 A 10 10 0 0 1 204 226 H 143 Z"/>
+  </g>
+</svg>

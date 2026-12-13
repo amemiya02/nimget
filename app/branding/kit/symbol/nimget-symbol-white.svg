@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">NimGet symbol (reversed, irradiation-thinned)</title>
+  <g id="symbol" fill="#FFFFFF">
+    <path d="M 52 30 H 155 L 214 89 V 114 L 128 200 L 42 114 V 40 A 10 10 0 0 1 52 30 Z"/>
+    <path d="M 42 155 L 113 226 H 52 A 10 10 0 0 1 42 216 Z"/>
+    <path d="M 214 155 V 216 A 10 10 0 0 1 204 226 H 143 Z"/>
+  </g>
+</svg>
