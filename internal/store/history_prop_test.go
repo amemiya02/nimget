@@ -22,7 +22,7 @@ import (
 // Property tests converting historical store bug fixes and implicit assumptions:
 //   - Assumption 4.2: sqliteDSN safely opens paths containing ?, #, and %
 //   - 2f69828: site credentials stay attached to their saved rules under unreadable keyring
-//   - Queue cache coherence: UpdateMany / DeleteMany preserve sealed headers and bump QueueVersion
+//   - Batch updates and deletes are atomic and preserve sealed headers
 
 func TestSQLiteDSNFormatting(t *testing.T) {
 	cases := []struct {
@@ -82,16 +82,16 @@ func TestPropStore_TimestampChronologicalOrder(t *testing.T) {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
-	listed, err := s.ListPublic(ctx)
+	listed, err := s.List(ctx)
 	if err != nil {
-		t.Fatalf("ListPublic: %v", err)
+		t.Fatalf("List: %v", err)
 	}
 	if len(listed) != len(offsets) {
-		t.Fatalf("ListPublic returned %d items, want %d", len(listed), len(offsets))
+		t.Fatalf("List returned %d items, want %d", len(listed), len(offsets))
 	}
 	for i := 1; i < len(listed); i++ {
 		if listed[i-1].CreatedAt.After(listed[i].CreatedAt) {
-			t.Fatalf("ListPublic out of chronological order at index %d: %s > %s",
+			t.Fatalf("List out of chronological order at index %d: %s > %s",
 				i, listed[i-1].CreatedAt.Format(time.RFC3339Nano), listed[i].CreatedAt.Format(time.RFC3339Nano))
 		}
 	}
@@ -236,8 +236,7 @@ func TestPropStore_UnreadableKeyringKeepsSiteCredentialsBound(t *testing.T) {
 	})
 }
 
-func TestPropStore_BatchMutationsPreserveSealedHeadersAndBumpVersion(t *testing.T) {
-	// Guards single-transaction UpdateMany/DeleteMany atomicity, sealed header preservation, and QueueVersion monotonicity.
+func TestPropStore_BatchMutationsAreAtomicAndPreserveSealedHeaders(t *testing.T) {
 	root := t.TempDir()
 	s, err := Open(filepath.Join(root, "batch.db"), nil)
 	if err != nil {
@@ -246,7 +245,7 @@ func TestPropStore_BatchMutationsPreserveSealedHeadersAndBumpVersion(t *testing.
 	defer s.Close()
 
 	ctx := context.Background()
-	proptest.Check(t, "store.batch_mutations_version_and_headers", 60, func(g *proptest.Gen) error {
+	proptest.Check(t, "store.batch_mutations_atomic_and_headers", 60, func(g *proptest.Gen) error {
 		n := g.IntRange(2, 12)
 		now := time.Now().UTC().Truncate(time.Second)
 		var items []download.Item
@@ -264,17 +263,13 @@ func TestPropStore_BatchMutationsPreserveSealedHeadersAndBumpVersion(t *testing.
 				CreatedAt:   now,
 				UpdatedAt:   now,
 			}
-			vBefore := s.QueueVersion()
 			if err := s.Create(ctx, item); err != nil {
 				return err
-			}
-			if s.QueueVersion() <= vBefore {
-				return fmt.Errorf("Create did not increment QueueVersion")
 			}
 			items = append(items, item)
 		}
 
-		// UpdateMany with stripped Headers (as Manager's public cache does): stored headers MUST stay intact!
+		// The manager updates rows without their headers, which must stay intact.
 		var updates []download.Item
 		for _, it := range items {
 			cp := it
@@ -283,12 +278,16 @@ func TestPropStore_BatchMutationsPreserveSealedHeadersAndBumpVersion(t *testing.
 			cp.Completed = g.Int64Range(0, 10000)
 			updates = append(updates, cp)
 		}
-		vBefore := s.QueueVersion()
-		if err := s.UpdateMany(ctx, updates); err != nil {
-			return fmt.Errorf("UpdateMany: %w", err)
+		missing := updates[0]
+		missing.ID = "missing"
+		if err := s.Update(ctx, append(slices.Clone(updates), missing)...); !errors.Is(err, download.ErrNotFound) {
+			return fmt.Errorf("Update with an unknown row = %v, want ErrNotFound", err)
 		}
-		if s.QueueVersion() <= vBefore {
-			return fmt.Errorf("UpdateMany did not increment QueueVersion")
+		if got, err := s.Get(ctx, updates[0].ID); err != nil || got.Status != download.StatusQueued {
+			return fmt.Errorf("a failed batch left a change behind: %s, %v", got.Status, err)
+		}
+		if err := s.Update(ctx, updates...); err != nil {
+			return fmt.Errorf("Update: %w", err)
 		}
 		for _, it := range updates {
 			got, err := s.Get(ctx, it.ID)
@@ -296,33 +295,28 @@ func TestPropStore_BatchMutationsPreserveSealedHeadersAndBumpVersion(t *testing.
 				return err
 			}
 			if got.Status != download.StatusPaused || got.Completed != it.Completed {
-				return fmt.Errorf("UpdateMany state mismatch for %s", it.ID)
+				return fmt.Errorf("Update state mismatch for %s", it.ID)
 			}
 			if got.Headers["Authorization"] != secretHeaders[it.ID]["Authorization"] {
-				return fmt.Errorf("UpdateMany clobbered sealed header for %s: got %q want %q", it.ID, got.Headers["Authorization"], secretHeaders[it.ID]["Authorization"])
+				return fmt.Errorf("Update clobbered sealed header for %s: got %q want %q", it.ID, got.Headers["Authorization"], secretHeaders[it.ID]["Authorization"])
 			}
 		}
 
-		// DeleteMany removes every specified ID and bumps QueueVersion.
 		var delIDs []string
 		for _, it := range items {
 			delIDs = append(delIDs, it.ID)
 		}
-		vBefore = s.QueueVersion()
-		if err := s.DeleteMany(ctx, delIDs); err != nil {
-			return fmt.Errorf("DeleteMany: %w", err)
+		if err := s.Delete(ctx, append(slices.Clone(delIDs), "missing")...); !errors.Is(err, download.ErrNotFound) {
+			return fmt.Errorf("Delete with an unknown row = %v, want ErrNotFound", err)
 		}
-		if s.QueueVersion() <= vBefore {
-			return fmt.Errorf("DeleteMany did not increment QueueVersion")
+		if remaining, err := s.List(ctx); err != nil || len(remaining) != n {
+			return fmt.Errorf("a failed batch deleted rows: %d of %d left, %v", len(remaining), n, err)
 		}
-		remaining, err := s.ListPublic(ctx)
-		if err != nil {
-			return err
+		if err := s.Delete(ctx, delIDs...); err != nil {
+			return fmt.Errorf("Delete: %w", err)
 		}
-		for _, r := range remaining {
-			if slices.Contains(delIDs, r.ID) || strings.HasPrefix(r.ID, delIDs[0][:6]) && slices.Contains(delIDs, r.ID) {
-				return fmt.Errorf("deleted ID %s still present", r.ID)
-			}
+		if remaining, err := s.List(ctx); err != nil || len(remaining) != 0 {
+			return fmt.Errorf("%d rows left after Delete, %v", len(remaining), err)
 		}
 		return nil
 	})

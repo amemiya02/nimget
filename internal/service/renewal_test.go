@@ -215,8 +215,12 @@ func testSignedURLRenewal(t *testing.T, freshETag, freshQuery string, wantRestar
 			t.Fatal(err)
 		}
 		_, api = startRenewalService(t, ctx, cfg)
-		if err := api.Retry(ctx, added.ID); err == nil || !strings.Contains(err.Error(), "RESTART_REQUIRED") {
-			t.Fatalf("ordinary retry = %v, want restart required", err)
+		if err := api.Retry(ctx, added.ID); err != nil {
+			t.Fatal(err)
+		}
+		rejected = waitRenewalTask(t, ctx, api, download.StatusFailed)
+		if again, err := os.ReadFile(dest + ".part"); err != nil || !bytes.Equal(again, part) || rejected.Recovery != download.RecoveryRestartRequired {
+			t.Fatalf("retry without a restart = %+v; want the saved bytes and another refusal (%v)", rejected, err)
 		}
 		if err := api.Restart(ctx, added.ID); err != nil {
 			t.Fatal(err)
@@ -236,8 +240,8 @@ func testSignedURLRenewal(t *testing.T, freshETag, freshQuery string, wantRestar
 		}
 		_, api = startRenewalService(t, ctx, cfg)
 		paused := waitRenewalTask(t, ctx, api, download.StatusPaused)
-		if paused.Completed != int64(pauseAt) || paused.URL != fresh || paused.Recovery != download.RecoveryValidateSource {
-			t.Fatalf("paused recovery = %+v, want fresh source and %d bytes", paused, pauseAt)
+		if paused.Completed != int64(pauseAt) || paused.URL != fresh || paused.Recovery != "" {
+			t.Fatalf("paused recovery = %+v, want the accepted source and %d bytes", paused, pauseAt)
 		}
 		if err := api.Resume(ctx, added.ID); err != nil {
 			t.Fatal(err)
@@ -252,6 +256,9 @@ func testSignedURLRenewal(t *testing.T, freshETag, freshQuery string, wantRestar
 	}
 	if !wantRestart && resumedStart.Load() != int64(pauseAt) {
 		t.Fatalf("request after pause and service restart started at %d, want %d", resumedStart.Load(), pauseAt)
+	}
+	if wantRestart {
+		wantVerifications *= 2 // the retry compared the bytes again
 	}
 	if got := verifications.Load(); got != wantVerifications {
 		t.Fatalf("saved-byte verifications = %d, want %d", got, wantVerifications)

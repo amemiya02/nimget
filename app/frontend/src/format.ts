@@ -1,8 +1,9 @@
 import type { T } from "./i18n";
-import { Phase, Recovery, Status, type Item } from "./api";
+import { Failure, type Item, Phase, Recovery, SourceKind, Status } from "./api";
 
 const units = ["B", "KiB", "MiB", "GiB", "TiB"];
 
+/** bytes keeps three significant digits: 5.80 GiB, 48.0 MiB, 900 MiB. */
 export function bytes(n: number): string {
   if (!(n >= 0)) return "?";
   let i = 0;
@@ -10,7 +11,16 @@ export function bytes(n: number): string {
     n /= 1024;
     i++;
   }
-  return i === 0 ? `${n} B` : `${n.toFixed(n < 10 ? 2 : 1)} ${units[i]}`;
+  return i === 0 ? `${n} B` : `${n.toFixed(n < 10 ? 2 : n < 100 ? 1 : 0)} ${units[i]}`;
+}
+
+/** progressText is "2.11 of 5.80 GiB": the unit appears once when both sides share it. */
+export function progressText(item: Item, t: T): string {
+  const done = bytes(item.completed);
+  if (!(item.total > 0)) return item.completed > 0 ? done : "";
+  const total = bytes(item.total);
+  const unit = total.slice(total.indexOf(" "));
+  return t("row.of", { done: done.endsWith(unit) ? done.slice(0, -unit.length) : done, total });
 }
 
 export function speed(bps: number): string {
@@ -57,16 +67,15 @@ export function joinPath(dir: string, name: string): string {
   return dir.endsWith(sep) ? dir + name : dir + sep + name;
 }
 
-/** parseSpeed reads "500K", "2M", "1.5 MB/s", or a byte count; "" is 0. */
-export function parseSpeed(text: string): number {
+/** parseSpeed reads "500K", "2M", "1.5 MB/s", or a byte count; "" is 0, and anything else null. */
+export function parseSpeed(text: string): number | null {
   const trimmed = text.trim();
   if (!trimmed) return 0;
   const m = trimmed.toUpperCase().replace(/\/S$/, "").replace(/I?B$/, "").match(/^(\d+(?:\.\d+)?)\s*([KMG]?)$/);
-  if (!m) throw new Error(`Invalid speed "${text}"; use for example 500K or 2M`);
+  if (!m) return null;
   const shift = { "": 0, K: 10, M: 20, G: 30 }[m[2] as "" | "K" | "M" | "G"];
   const speed = Math.round(parseFloat(m[1]) * 2 ** shift);
-  if (!Number.isSafeInteger(speed)) throw new RangeError(`Speed "${text}" is too large`);
-  return speed;
+  return Number.isSafeInteger(speed) ? speed : null;
 }
 
 /** parseOptionalConnections parses "" as 0 or an integer in [1, max], returning null on invalid input. */
@@ -83,15 +92,26 @@ export function canPause(item: Item): boolean {
 }
 
 export function canResume(item: Item): boolean {
-  return item.status === Status.StatusPaused && item.recovery !== Recovery.RecoveryRestartRequired;
+  return item.status === Status.StatusPaused;
+}
+
+/** awaitsRetry reports a download that lost its connection and starts again by itself. */
+export function awaitsRetry(item: Item): boolean {
+  return item.status === Status.StatusQueued && !!item.retryAt;
 }
 
 export function canRetry(item: Item): boolean {
-  return item.status === Status.StatusFailed && !item.duplicateOf && item.recovery !== Recovery.RecoveryRestartRequired;
+  return (item.status === Status.StatusFailed || awaitsRetry(item)) && !item.duplicateOf;
 }
 
-export function canRemove(item: Item): boolean {
-  return item.status !== Status.StatusRunning;
+/** canRefresh reports a stopped web download, which can go on with a fresh link. */
+export function canRefresh(item: Item): boolean {
+  return item.sourceKind !== SourceKind.SourceMagnet && (canRetry(item) || canResume(item));
+}
+
+/** canRestart reports a download that only the user may start over: its saved data goes. */
+export function canRestart(item: Item): boolean {
+  return canRefresh(item) && (item.recovery === Recovery.RecoveryRestartRequired || item.failure === Failure.FailureWebPage);
 }
 
 export function speedText(bps: number): string {
@@ -108,6 +128,35 @@ export function looksLikeURL(text: string): boolean {
 
 export function looksLikeMagnet(text: string): boolean {
   return /^magnet:/i.test(text.trim());
+}
+
+/** displayURL leaves out what can be secret: user info, the query, and magnet trackers. */
+export function displayURL(text: string): string {
+  try {
+    const url = new URL(text);
+    if (url.protocol === "magnet:") return `magnet:?xt=${url.searchParams.get("xt") ?? "…"}`;
+    return `${url.origin}${url.pathname}${url.search && "?…"}`;
+  } catch {
+    return "";
+  }
+}
+
+const dateFormats = {
+  time: { hour: "2-digit", minute: "2-digit" },
+  day: { month: "short", day: "numeric" },
+  full: { dateStyle: "medium", timeStyle: "short" },
+} as const;
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/** dateText formats a service time. "short" is the time of day today, and the date otherwise. */
+export function dateText(iso: string, style: "short" | "full", lang: string): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return "";
+  const kind = style === "full" ? "full" : at.toDateString() === new Date().toDateString() ? "time" : "day";
+  // Creating a formatter is slow enough to notice in a long list.
+  let formatter = formatters.get(lang + kind);
+  if (!formatter) formatters.set(lang + kind, formatter = new Intl.DateTimeFormat(lang, dateFormats[kind]));
+  return formatter.format(at);
 }
 
 export function taskName(item: Item): string {

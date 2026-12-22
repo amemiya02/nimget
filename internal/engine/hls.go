@@ -15,6 +15,22 @@ var errPlaylist = errors.New("resource is an HLS playlist")
 
 const supportedMediaSource = "Try a direct media file or an on-demand HLS link with the required tracks in one stream."
 
+// hlsLimiter lets the HLS source read within the engine's limiters.
+type hlsLimiter struct{ *Engine }
+
+func (l hlsLimiter) Burst() int { return l.grant(bufferSize) }
+
+func (l hlsLimiter) WaitN(ctx context.Context, n int) error {
+	for n > 0 {
+		granted, err := l.admit(ctx, n)
+		if err != nil {
+			return err
+		}
+		n -= granted
+	}
+	return nil
+}
+
 // downloadHLS fetches a playlist's segments into dest with the engine's
 // client, headers, retries, and limiters. Resume works per segment.
 func (e *Engine) downloadHLS(ctx context.Context, rawURL, dest string, onProgress func(Progress)) error {
@@ -26,20 +42,12 @@ func (e *Engine) downloadHLS(ctx context.Context, rawURL, dest string, onProgres
 			return err
 		}
 	}
-	headers := e.cfg.Headers.Clone()
-	for _, name := range engineOwnedHeaders {
-		headers.Del(name)
-	}
-	limiters := make([]hls.Limiter, len(e.cfg.Limiters))
-	for i, l := range e.cfg.Limiters {
-		limiters[i] = l
-	}
 	opts := hls.Options{
 		// The probe client negotiates HTTP/2, which suits many small requests.
-		Client: e.cfg.ProbeClient, Headers: headers, UserAgent: e.cfg.UserAgent,
+		Client: e.cfg.ProbeClient, Headers: e.cfg.Headers, UserAgent: e.cfg.UserAgent,
 		Concurrency: min(e.cfg.Connections, 8), MaxAttempts: e.cfg.MaxAttempts,
 		BaseBackoff: e.cfg.BaseBackoff, MaxBackoff: e.cfg.MaxBackoff, StallTimeout: e.cfg.StallTimeout,
-		Limiters: limiters, RequireFresh: e.cfg.ValidateSource, ResumeKey: e.cfg.ResumeKey,
+		Limiters: []hls.Limiter{hlsLimiter{e}}, RequireFresh: e.cfg.ValidateSource, ResumeKey: e.cfg.ResumeKey,
 	}
 	var progress func(hls.Progress)
 	if onProgress != nil {

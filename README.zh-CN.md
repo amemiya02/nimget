@@ -30,15 +30,15 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/nimget-desktop-dark-zh.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/nimget-desktop-zh.png">
-    <img src="docs/assets/nimget-desktop-zh.png" alt="NimGet 桌面下载队列预览，展示下载中、已暂停、排队和已完成任务" width="100%">
+    <img src="docs/assets/nimget-desktop-zh.png" alt="NimGet 桌面下载队列，按下载中、排队中、失败、已暂停和已完成分组" width="100%">
   </picture>
 </p>
 
-<p align="center"><sub>桌面端浅色与深色模式预览（自动随 GitHub 外观切换）。可在「设置」中切换标准或紧凑列表密度。</sub></p>
+<p align="center"><sub>桌面端浅色与深色模式预览（自动随 GitHub 外观切换）。</sub></p>
 
 ## 主要能力
 
-- 单个 HTTP(S) 文件最多拆分为 32 个并发连接，空闲连接会自动分担慢连接的剩余分片；崩溃或重启后可从已校验的断点继续下载。
+- 单个 HTTP(S) 文件最多拆分为 32 个并发连接，空闲连接会自动分担慢连接的剩余分片；崩溃或重启后可从已校验的断点继续下载，网络中断后会自动重试。
 - 基于 SQLite 持久化队列，支持任务优先级、单主机连接数上限、全局与单任务限速、定时下载规则以及数千任务下的批量操作。
 - 支持公开的 BitTorrent v1、v2 与混合磁力链接（含并发分片校验），以及 AES-128-CBC 加密 HLS 流的顺序直写与可选 FFmpeg 转 MP4（[支持的下载类型](docs/usage.md)）。
 - 提供 Chrome / Edge Manifest V3 配套扩展，支持手动发送链接、可选自动接管浏览器下载以及携带当前网站会话（[浏览器接管说明](docs/browser-handoff.md)）。
@@ -59,20 +59,20 @@
 
 ### 主流下载器对比（macOS，Apple M4 Pro）
 
-使用 `tools/bench -suite -gate` 在本地回环环境测试：各客户端轮换交替执行、清除代理环境变量、记录操作系统统计的 CPU 时间与峰值常驻内存（RSS），每轮均验证输出文件的 SHA-256。参测客户端为 NimGet、curl 8.14.1、GNU Wget 1.25.0 与 yt-dlp 2026.08.19（主机安装 `aria2c`、`axel` 或 `wget2` 时会自动纳入测试）。
+以下为 2026 年 12 月 22 日运行 `tools/bench -suite` 五轮的中位数：本地回环环境，各客户端轮换交替执行，不使用代理，CPU 时间与峰值常驻内存（RSS）取自操作系统，每个输出文件均验证 SHA-256。参测客户端为 NimGet（最多 16 条连接）、curl 8.14.1、GNU Wget 1.25.0 与 yt-dlp 2026.08.19（安装 `aria2c`、`axel` 或 `wget2` 时会自动纳入测试）。
 
 | 测试场景 | NimGet | curl (1) | wget (1) | yt-dlp |
 | --- | ---: | ---: | ---: | ---: |
-| 单连接限速 CDN（32 MiB，4 MiB/s/连接，15 ms 延迟） | **0.59 秒**（53.8 MiB/s） | 8.01 秒（4.0 MiB/s） | 8.01 秒（4.0 MiB/s） | 8.56 秒（3.7 MiB/s） |
-| 慢尾边缘连接（32 MiB，其中 1 条流限速 0.5 MiB/s） | **3.94 秒**（8.1 MiB/s） | 8.02 秒（4.0 MiB/s） | 8.02 秒（4.0 MiB/s） | 8.46 秒（3.8 MiB/s） |
-| 不限速回环传输（512 MiB，NimGet 含完整 `fsync`） | **0.26 秒**（1,979 MiB/s） | 0.33 秒（1,571 MiB/s） | 0.14 秒（3,565 MiB/s）\* | 0.54 秒（943 MiB/s） |
-| 不支持 Range 的单流回退（128 MiB，7 轮中位数） | **0.06 秒**（2,256 MiB/s） | 0.08 秒（1,527 MiB/s） | 0.04 秒（3,309 MiB/s）\* | 0.40 秒（317 MiB/s） |
-| AES-128-CBC 加密 HLS（64 x 256 KiB MPEG-TS，8 并发） | **0.06 秒**（270 MiB/s） | 不适用 | 不适用 | 0.60 秒（26.7 MiB/s） |
+| 单连接限速 CDN（64 MiB，4 MiB/s/连接，15 ms 延迟） | **1.06 秒**（60.1 MiB/s） | 16.01 秒（4.0 MiB/s） | 16.02 秒（4.0 MiB/s） | 16.42 秒（3.9 MiB/s） |
+| 慢尾边缘连接（64 MiB，其中 1 条流限速 0.5 MiB/s） | **4.44 秒**（14.4 MiB/s） | 16.01 秒（4.0 MiB/s） | 16.02 秒（4.0 MiB/s） | 16.42 秒（3.9 MiB/s） |
+| 不限速回环传输（512 MiB） | 0.29 秒（1,789 MiB/s） | 0.37 秒（1,373 MiB/s）\* | **0.17 秒**（2,997 MiB/s）\* | 0.58 秒（889 MiB/s） |
+| 不支持 Range 的单流回退（128 MiB） | 0.19 秒（675 MiB/s） | 0.09 秒（1,362 MiB/s）\* | **0.05 秒**（2,427 MiB/s）\* | 0.42 秒（308 MiB/s） |
+| AES-128-CBC 加密 HLS（64 x 256 KiB MPEG-TS，8 并发） | **0.04 秒**（427 MiB/s） | 不适用 | 不适用 | 0.55 秒（29.1 MiB/s） |
 
-- 在单连接限速 CDN 场景下，NimGet 速度达到 curl 与 wget 的 13.5 倍；折合 1 Gbps 带宽下仅占 0.27 核 CPU（curl 为 0.49 核，yt-dlp 为 2.00 核）。
-- 在 512 MiB 不限速基准中，NimGet 折合 1 Gbps 仅占 0.04 核 CPU（门禁上限 1.0 核），峰值 RSS 为 34.8 MB（门禁上限 100 MB）。
-- 在 AES-128-CBC 加密 HLS 场景下，NimGet 顺序滑动窗口直写比 yt-dlp 快 10.1 倍；CPU 占用仅为 yt-dlp 的 1/16（0.29 核对比 4.61 核），峰值内存减半（38.4 MB 对比 76.5 MB）。
-- \*`wget` 与 `curl` 退出前不调用 `fsync()`；NimGet 在重命名落盘前会对文件及父目录执行持久化同步。
+- 在单连接限速 CDN 场景下，NimGet 的速度是 curl 与 wget 的 15 倍；折合 1 Gbps 带宽占用 0.21 核 CPU（curl 为 0.43 核，yt-dlp 为 0.98 核）。
+- 在 512 MiB 传输中，折合 1 Gbps 占用 0.05 核 CPU，峰值 RSS 为 36.9 MB（门禁上限分别为 1.0 核与 100 MB）。
+- 在加密 HLS 场景下，NimGet 比 yt-dlp 快 14.7 倍，CPU 时间为其 1/17，内存约为其一半（39.1 MB 对比 77.3 MB）。
+- \*`curl` 与 `wget` 退出前不调用 `fsync()`。NimGet 会先同步文件及其所在目录，再让完成的文件以正式名称出现。
 
 ### Windows 11 上与 aria2、curl 的对比
 
@@ -85,35 +85,32 @@
 
 公网实际下载速度取决于源站和网络条件。完整测试方法、Windows 数据及复现命令见 [docs/http-benchmarks.md](docs/http-benchmarks.md)。
 
-### 队列、引擎与前端微基准
+### 队列微基准
 
-| 核心路径 | 实测开销 |
+以下为在同一台机器上运行 `go test -run '^$' -bench . -benchmem ./internal/manager ./internal/magnet` 至少六次的中位数：
+
+| 操作 | 实测开销 |
 | --- | ---: |
-| 待处理任务检查（`HasPending`，2,000 任务） | 17.6 ns（0 次分配） |
-| 队列调度扫描（`schedule`，2,000 任务） | 14.9 ns（0 次分配） |
-| 孤立任务恢复扫描（`requeueOrphans`，2,000 任务） | 14.7 ns（0 次分配） |
-| 队列快照读取（`List`，2,000 任务） | 59.2 us（2 次分配） |
-| 重名目标路径分配（12,000+ 次冲突，含 SQLite 写入） | 102 us（275 次分配） |
-| 无上限限速器热路径（16 MiB，8 并发） | 3.02 us |
-| 磁力目录并发校验（16 MiB） | 1.16 ms（14.47 GB/s） |
-| 前端队列批量事件合并（500 事件，10,000 任务） | 0.135 ms |
-| 前端筛选视图切换（500 次切换，10,000 任务） | 0.014 ms |
+| 读取队列（2,000 个下载） | 0.09 ms（1 次分配） |
+| 向 2,000 个下载的队列添加一个下载，并写入 SQLite | 0.10 ms |
+| 一次暂停或继续 100 个下载，并写入 SQLite | 0.74 ms |
+| 校验 16 MiB 磁力下载数据 | 10.6 ms（1.48 GiB/s） |
 
 ## 测试与验证结果
 
 每次发布前均覆盖 Go 核心引擎、Wails 桌面宿主、浏览器扩展、React 前端以及主流下载器集成基准：
 
-| 测试套件 | 运行命令 | 结果 |
-| --- | --- | --- |
-| Go 核心、CLI 与 32 组随机属性测试 | `go vet ./... && go test -race ./...` | 全部通过（20+ 个包，开启竞态检测） |
-| Wails 桌面宿主（`app/`） | `cd app && go vet -tags production ./... && go test ./...` | 全部通过 |
-| 浏览器扩展单元与属性测试 | `node --test tests/extension/*.test.mjs` | 29/29 通过 |
-| 桌面前端端到端与属性测试 | `cd app/frontend && npm run build && npx playwright test` | 56/56 通过 |
-| 2,000 任务实时进度 UI 压测 | `NIMGET_QUEUE_FIXTURE=... npx playwright test tests/large-queue-benchmark.spec.ts` | 通过（首屏 209 ms，0 次长任务，128 次实时更新总脚本耗时 201 ms） |
-| 主流下载器基准集成测试 | `go test -race -count=1 ./tools/bench` | 6/6 通过（SHA-256 一致性与 CPU/RSS 门禁） |
-| CLI 无桌面依赖隔离检查 | `go list -deps ./cmd/nimget \| grep -i wails` | 通过（CLI 不引入 Wails） |
+| 测试套件 | 运行命令 |
+| --- | --- |
+| Go 核心与 CLI（开启竞态检测） | `go vet ./... && go test -race ./...` |
+| Wails 桌面宿主（`app/`） | `cd app && go vet -tags production ./... && go test -tags production ./...` |
+| 浏览器扩展 | `node --test tests/extension/*.test.mjs` |
+| 在真实浏览器中测试桌面界面与扩展弹窗 | `cd app/frontend && npm run build && npx playwright test` |
+| 2,000 任务实时进度 UI 压测 | `NIMGET_QUEUE_FIXTURE=... npx playwright test tests/large-queue-benchmark.spec.ts` |
+| 主流下载器对比工具 | `go test -race -count=1 ./tools/bench` |
+| CLI 无桌面依赖隔离检查 | `go list -deps ./cmd/nimget \| grep -i wails`（应无输出） |
 
-覆盖 Go（`internal/proptest`）、扩展与 Playwright 的 42 组自动化属性测试锁定了所有历史缺陷边界，包括 Windows 保留设备名清洗、悬空符号链接目录逃逸、AES-128-CBC 流式块对齐、多值 `Content-Encoding`、cURL 引号解析与请求头注入拦截、含特殊字符的 SQLite URI 路径，以及系统密钥链不可用时手动代理的 fail-closed 启动行为。
+Go（`internal/proptest`）、扩展与 Playwright 中的属性测试覆盖了示例测试难以想到的输入，包括 Windows 保留设备名清洗、悬空符号链接目录逃逸、AES-128-CBC 流式块对齐、多值 `Content-Encoding`、cURL 引号解析与请求头注入拦截、含特殊字符的 SQLite URI 路径，以及系统密钥链不可用时手动代理的 fail-closed 启动行为。
 
 ## Windows 安装
 
@@ -129,7 +126,7 @@
 
 1. 打开 NimGet，点击 **新建下载**（`Cmd+N` 或 `Ctrl+N`），粘贴 HTTP(S) 链接、批量模式（如 `img[001-120].jpg`）、磁力链接或浏览器的「复制为 cURL」命令。
 2. 如需在 Chrome 或 Edge 中接管下载，从同一发行版下载 Chromium 扩展 ZIP，并按[浏览器配对指南](docs/browser-pairing.md)完成配对。
-3. 点击侧栏的 **检查更新** 查看新版本；NimGet 会在安装包加入已完成列表前自动校验校验和。
+3. 在 **设置** 的 **通用** 页点击 **立即检查** 查看新版本；NimGet 会在安装包加入已完成列表前自动校验校验和。
 
 ## 命令行使用
 

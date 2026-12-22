@@ -144,14 +144,12 @@ func New(cfg Config) (*Service, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Service{
-		cfg: cfg, log: cfg.Logger, store: db, manager: mgr,
-		server: &http.Server{
-			Handler:           api.NewHandler(mgr, broker, api.Config{Token: token, Logger: cfg.Logger, ExtensionPairings: extensionPairings{SQLite: db, settings: mgr.Settings}, ExtensionHandoffs: mgr}),
-			ReadHeaderTimeout: 10 * time.Second,
-		},
-		closed: make(chan struct{}),
-	}, nil
+	server := &http.Server{
+		Handler:           api.NewHandler(mgr, broker, api.Config{Token: token, Logger: cfg.Logger, ExtensionPairings: extensionPairings{SQLite: db, settings: mgr.Settings}, ExtensionHandoffs: mgr}),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	server.RegisterOnShutdown(broker.Close)
+	return &Service{cfg: cfg, log: cfg.Logger, store: db, manager: mgr, server: server, closed: make(chan struct{})}, nil
 }
 
 // Start listens on the loopback address and runs the queue. The service stops

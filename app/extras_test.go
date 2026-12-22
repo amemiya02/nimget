@@ -9,18 +9,6 @@ import (
 	"github.com/amemiya02/nimget/internal/download"
 )
 
-func TestDrained(t *testing.T) {
-	items := []download.Item{{Status: download.StatusCompleted}, {Status: download.StatusPaused}, {Status: download.StatusFailed}}
-	if !drained(items) {
-		t.Fatal("completed, paused, and failed downloads block the queue")
-	}
-	for _, s := range []download.Status{download.StatusQueued, download.StatusRunning} {
-		if drained(append(items, download.Item{Status: s})) {
-			t.Fatalf("a %s download counted as done", s)
-		}
-	}
-}
-
 func TestWhenDoneFiresOnce(t *testing.T) {
 	d := &Desktop{}
 	if err := d.SetWhenDone("reboot"); err == nil {
@@ -37,12 +25,14 @@ func TestWhenDoneFiresOnce(t *testing.T) {
 
 func TestOfferable(t *testing.T) {
 	for text, want := range map[string]bool{
-		"https://example.com/a.zip":   true,
-		"  http://x.test/a  ":         true,
-		"curl 'https://x.test/a'":     true,
-		"ftp://x.test/a":              false,
-		"see https://x.test/a":        false,
-		"https://x.test/a\nhttps://b": false,
+		"https://example.com/a.zip": true,
+		"  http://x.test/a  ":       true,
+		"curl 'https://x.test/a'":   true,
+		"magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056": true,
+		"magnet:?xt=urn:btih:short":                                    false,
+		"ftp://x.test/a":                                               false,
+		"see https://x.test/a":                                         false,
+		"https://x.test/a\nhttps://b":                                  false,
 	} {
 		if got := offerable(text); got != want {
 			t.Errorf("offerable(%q) = %v, want %v", text, got, want)
@@ -73,8 +63,8 @@ func TestDesktopQueueImportAcceptsWebLinks(t *testing.T) {
 	if err != nil || result.Added != 1 || len(result.Failed) != 1 || result.Failed[0] != 1 {
 		t.Fatalf("import queue result = %+v, %v", result, err)
 	}
-	items, err := d.List()
-	if err != nil || len(items) != 1 || items[0].SourceKind == download.SourceMagnet {
-		t.Fatalf("queue after importing: %+v, %v", items, err)
+	items, _ := d.mgr.ListSnapshot()
+	if len(items) != 1 || items[0].SourceKind == download.SourceMagnet {
+		t.Fatalf("queue after importing: %+v", items)
 	}
 }

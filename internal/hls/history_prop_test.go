@@ -1,10 +1,9 @@
 package hls
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/aes"
-	"crypto/cipher"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -23,71 +22,52 @@ import (
 //     non-finite EXTINF rejection, int64 BYTERANGE/MEDIA-SEQUENCE/RESOLUTION overflow,
 //     case-insensitive Content-Range unit parsing.
 
-func TestPropHLS_CBCDecryptInPlaceAndStreamingEquivalence(t *testing.T) {
-	// Proves AES-128-CBC PKCS#7 equivalence across random keys, IVs, lengths, and chunk splits.
+func TestPropHLS_CBCStreamingRoundTrip(t *testing.T) {
+	// Random keys, IVs, lengths and chunk splits, some past the transfer buffer.
 	proptest.Check(t, "hls.cbc_roundtrip_and_padding", 200, func(g *proptest.Gen) error {
-		key := g.Bytes(16, 16)
-		iv := g.Bytes(16, 16)
-		plain := g.Bytes(0, 64<<10)
-
+		key, iv := g.Bytes(16, 16), g.Bytes(16, 16)
+		plain := g.Bytes(0, proptest.OneOf(g, 40, 64<<10, 600<<10))
 		block, err := aes.NewCipher(key)
 		if err != nil {
 			return err
 		}
-		pad := aes.BlockSize - (len(plain) % aes.BlockSize)
-		padded := make([]byte, len(plain)+pad)
-		copy(padded, plain)
-		for i := len(plain); i < len(padded); i++ {
-			padded[i] = byte(pad)
-		}
-		ciphertext := make([]byte, len(padded))
-		cipher.NewCBCEncrypter(block, iv).CryptBlocks(ciphertext, padded)
-
-		// 1. In-place decryption path.
-		buf := append([]byte(nil), ciphertext...)
-		n, err := decryptInPlace(block, iv, buf)
-		if err != nil {
-			return fmt.Errorf("decryptInPlace failed on valid ciphertext (plainLen=%d): %v", len(plain), err)
-		}
-		if !bytes.Equal(buf[:n], plain) {
-			return fmt.Errorf("decryptInPlace mismatch (plainLen=%d)", len(plain))
-		}
-
-		// 2. Streaming cbcDecryptSink path with randomized arbitrary chunk boundaries.
-		tmp, err := os.CreateTemp(t.TempDir(), "cbc-*")
-		if err != nil {
-			return err
-		}
-		defer tmp.Close()
-		bw := bufio.NewWriterSize(tmp, hlsBufferSize)
-		dec := newCBCDecryptSinkWithBlock(tmp, bw, block, iv)
-		defer dec.release()
-
-		for off := 0; off < len(ciphertext); {
-			step := g.IntRange(1, max(1, len(ciphertext)/4))
-			end := min(len(ciphertext), off+step)
-			if _, err := dec.Write(ciphertext[off:end]); err != nil {
-				return fmt.Errorf("cbcDecryptSink.Write: %v", err)
+		ciphertext := encrypt(key, iv, plain)
+		decrypt := func(data []byte) ([]byte, error) {
+			var out memSink
+			dec := newCBCSink(&out, block, iv)
+			defer dec.release()
+			// A failed attempt must leave no trace in the next one.
+			if _, err := dec.Write(data[:g.IntRange(0, len(data))]); err != nil {
+				return nil, err
 			}
-			off = end
+			if err := dec.reset(); err != nil {
+				return nil, err
+			}
+			for len(data) > 0 {
+				n := min(len(data), g.IntRange(1, max(1, len(ciphertext)/4)))
+				if _, err := dec.Write(data[:n]); err != nil {
+					return nil, err
+				}
+				data = data[n:]
+			}
+			err := dec.finish()
+			return out.Bytes(), err
 		}
-		if err := dec.finish(); err != nil {
-			return fmt.Errorf("cbcDecryptSink.finish: %v", err)
-		}
-		got, err := os.ReadFile(tmp.Name())
+		got, err := decrypt(ciphertext)
 		if err != nil {
-			return err
+			return fmt.Errorf("rejected valid ciphertext of %d bytes: %w", len(ciphertext), err)
 		}
 		if !bytes.Equal(got, plain) {
-			return fmt.Errorf("cbcDecryptSink mismatch (got=%d want=%d)", len(got), len(plain))
+			return fmt.Errorf("decrypted %d bytes that differ from the %d expected", len(got), len(plain))
 		}
-
-		// 3. Corrupted final block padding must fail.
-		corrupt := append([]byte(nil), ciphertext...)
-		if len(corrupt) >= 2*aes.BlockSize {
-			corrupt[len(corrupt)-aes.BlockSize-1] ^= 0xff // flips last padding byte after CBC XOR
-			if _, err := decryptInPlace(block, iv, corrupt); err == nil {
-				return fmt.Errorf("decryptInPlace accepted corrupted padding byte")
+		if _, err := decrypt(ciphertext[:len(ciphertext)-g.IntRange(1, 15)]); err == nil {
+			return errors.New("accepted a truncated last block")
+		}
+		if len(ciphertext) >= 2*aes.BlockSize {
+			corrupt := bytes.Clone(ciphertext)
+			corrupt[len(corrupt)-aes.BlockSize-1] ^= 0xff // flips the last padding byte
+			if _, err := decrypt(corrupt); err == nil {
+				return errors.New("accepted corrupted padding")
 			}
 		}
 		return nil
@@ -150,7 +130,7 @@ func TestPropHLS_WorkDirRejectsForeignOwnerAndUnrecognizedFiles(t *testing.T) {
 		ownerA := workOwner("task-" + g.AlphaNum(6, 12))
 		ownerB := workOwner("other-" + g.AlphaNum(6, 12))
 		items := []item{{URI: "https://media.example/0.ts", Len: -1}}
-		if err := prepareWorkDir(work, "https://media.example/index.m3u8", ownerA, Options{UserAgent: "nimget/1.0"}, items); err != nil {
+		if _, err := prepareWorkDir(work, "https://media.example/index.m3u8", ownerA, Options{UserAgent: "nimget/1.0"}, items); err != nil {
 			return err
 		}
 		// Foreign owner cannot remove ownerA's work dir.

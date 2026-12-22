@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 
 	"github.com/amemiya02/nimget/internal/partialfile"
 	"github.com/amemiya02/nimget/internal/transfer"
@@ -99,8 +99,8 @@ func (c checkpoint) validate() error {
 	if c.Identity == "" || (c.Size <= 0 && !(c.Size == 0 && c.FileID != "" && len(c.Remaining) == 0)) {
 		return errors.New("checkpoint has no identity or size")
 	}
-	remaining := append([]interval(nil), c.Remaining...)
-	sort.Slice(remaining, func(i, j int) bool { return remaining[i].Start < remaining[j].Start })
+	remaining := slices.Clone(c.Remaining)
+	sortIntervals(remaining)
 	for i, iv := range remaining {
 		if iv.Start < 0 || iv.End <= iv.Start || iv.End > c.Size {
 			return fmt.Errorf("invalid remaining interval %+v", iv)

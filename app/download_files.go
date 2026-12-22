@@ -20,11 +20,7 @@ type MissingDownloadFile struct {
 func (d *Desktop) MissingDownloadFiles(ctx context.Context, ids []string) (map[string]MissingDownloadFile, error) {
 	return withManager(d, func(m *manager.Manager) (map[string]MissingDownloadFile, error) {
 		missing := make(map[string]MissingDownloadFile)
-		items, err := m.GetMany(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
+		for _, item := range m.GetMany(ids) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}

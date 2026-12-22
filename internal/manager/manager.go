@@ -11,10 +11,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,20 +24,6 @@ import (
 	"github.com/amemiya02/nimget/internal/netproxy"
 	"github.com/amemiya02/nimget/internal/settings"
 	"golang.org/x/time/rate"
-)
-
-var (
-	ErrInvalidTransition = download.ErrInvalidTransition
-	ErrActive            = download.ErrActive
-)
-
-const (
-	// busyRetryDelay is how long a download whose destination is locked by
-	// another process waits before the scheduler tries it again.
-	busyRetryDelay = 5 * time.Second
-	// limiterBurst bounds one limiter wait; the engine reads in slices no
-	// larger than this while a limit is in force.
-	limiterBurst = 256 << 10
 )
 
 type Options struct {
@@ -63,26 +47,6 @@ type Options struct {
 	InspectTimeout time.Duration
 }
 
-// job is the in-memory state of a started runner. item mirrors the stored row
-// and is guarded by Manager.mu. The engine reports progress into the atomics
-// without taking any manager lock, so a slow SQLite write can never stall the
-// engine; the Run loop copies it into item and publishes it.
-type job struct {
-	cancel         context.CancelFunc
-	checkpointDone chan struct{}
-	item           download.Item
-	completed      atomic.Int64
-	total          atomic.Int64
-	// host and conns are this job's share of the per-host connection cap.
-	host    string
-	conns   int
-	limiter *rate.Limiter
-}
-
-func (j *job) progress() (completed, total int64) {
-	return j.completed.Load(), j.total.Load()
-}
-
 type Manager struct {
 	repo    download.Repository
 	runner  download.Runner
@@ -102,16 +66,16 @@ type Manager struct {
 	// settings is replaced under mu and read without it.
 	settings atomic.Pointer[settings.Settings]
 
-	// mu serializes status transitions, guards active, retryAt, hostConns,
-	// reservations, and job items, and orders published events with the state
-	// they describe. Publish must not block.
-	mu           sync.Mutex
-	sequence     int64
-	active       map[string]*job
-	retryAt      map[string]time.Time
-	hostConns    map[string]int
-	reservations *reservationIndex
-	queue        *queueCache
+	// mu guards the queue below and orders published events with the state they
+	// describe. Hold it for memory and store access only: a job owns its task's
+	// files, so work on them needs no lock. Publish must not block.
+	mu       sync.Mutex
+	sequence int64
+	tasks    map[string]*task
+	order    []*task          // all tasks, oldest first
+	active   map[string]*task // tasks with a job
+	reserved *reservations
+	closing  bool // Run is stopping; nothing new may join wg
 }
 
 func New(repo download.Repository, runner download.Runner, opts Options) (*Manager, error) {
@@ -147,39 +111,11 @@ func New(repo download.Repository, runner download.Runner, opts Options) (*Manag
 		repo: repo, runner: runner, opts: opts, roots: roots, log: opts.Logger,
 		wake: make(chan struct{}, 1), progressWake: make(chan struct{}, 1),
 		global: rate.NewLimiter(rate.Inf, limiterBurst),
-		active: make(map[string]*job), retryAt: make(map[string]time.Time), hostConns: make(map[string]int),
-		reservations: newReservationIndex(),
-		queue:        newQueueCache(),
+		tasks:  make(map[string]*task), active: make(map[string]*task), reserved: newReservations(),
 	}
-	stored, ok, err := repo.LoadSettings(context.Background())
+	stored, err := m.loadSettings(context.Background())
 	if err != nil {
 		return nil, err
-	}
-	if !ok {
-		stored = opts.Defaults
-	}
-	if err := stored.Validate(); err != nil {
-		// When the OS keyring is temporarily unavailable, a sealed manual proxy
-		// URL reads back empty. Keep all non-proxy user settings intact while
-		// leaving Proxy.Mode == ModeManual (which fails closed on network I/O
-		// and blocks magnets) instead of resetting the entire configuration.
-		unreadableManualProxy := stored.Proxy.Mode == netproxy.ModeManual && stored.Proxy.URL == ""
-		if unreadableManualProxy {
-			probe := stored
-			probe.Proxy = netproxy.Config{Mode: netproxy.ModeSystem}
-			if probe.Validate() == nil {
-				m.log.Error("manual proxy URL is unavailable without credential storage; keeping other settings and failing proxy requests closed")
-				err = nil
-			}
-		}
-		if err != nil {
-			// A bad row must not keep the service from starting.
-			m.log.Error("stored settings are invalid; using defaults", "err", err)
-			stored = opts.Defaults
-		}
-	}
-	if stored.TorrentUploadLimit == 0 {
-		stored.TorrentUploadLimit = settings.DefaultTorrentUploadLimit
 	}
 	m.torrentUpload = rate.NewLimiter(rate.Limit(stored.TorrentUploadLimit), magnet.UploadBurst)
 	m.magnets = magnet.NewRunner(m.global, m.torrentUpload, magnet.Options{
@@ -188,19 +124,47 @@ func New(repo download.Repository, runner download.Runner, opts Options) (*Manag
 		StallTimeout: opts.MagnetStallTimeout,
 	})
 	m.settings.Store(&stored)
+	if err := m.load(context.Background()); err != nil {
+		return nil, err
+	}
 	m.applySchedule(opts.Now())
 	return m, nil
+}
+
+func (m *Manager) loadSettings(ctx context.Context) (settings.Settings, error) {
+	stored, ok, err := m.repo.LoadSettings(ctx)
+	if err != nil {
+		return settings.Settings{}, err
+	}
+	if !ok {
+		stored = m.opts.Defaults
+	}
+	if err := stored.Validate(); err != nil {
+		// When the OS keyring is temporarily unavailable, a sealed manual proxy
+		// URL reads back empty. Keep all non-proxy user settings intact while
+		// leaving Proxy.Mode == ModeManual (which fails closed on network I/O
+		// and blocks magnets) instead of resetting the entire configuration.
+		probe := stored
+		probe.Proxy = netproxy.Config{Mode: netproxy.ModeSystem}
+		if stored.Proxy.Mode == netproxy.ModeManual && stored.Proxy.URL == "" && probe.Validate() == nil {
+			m.log.Error("manual proxy URL is unavailable without credential storage; keeping other settings and failing proxy requests closed")
+		} else {
+			// A bad row must not keep the service from starting.
+			m.log.Error("stored settings are invalid; using defaults", "err", err)
+			stored = m.opts.Defaults
+		}
+	}
+	if stored.TorrentUploadLimit == 0 {
+		stored.TorrentUploadLimit = settings.DefaultTorrentUploadLimit
+	}
+	return stored, nil
 }
 
 // allowedRoots are the service's download roots plus the directories picked
 // in the GUI.
 func (m *Manager) allowedRoots() []string {
-	extra := m.Settings().ExtraRoots
-	if len(extra) == 0 {
-		return m.roots
-	}
-	roots := append([]string(nil), m.roots...)
-	for _, dir := range extra {
+	roots := slices.Clip(m.roots)
+	for _, dir := range m.Settings().ExtraRoots {
 		if resolved, err := resolveRoots([]string{dir}); err == nil {
 			roots = append(roots, resolved...)
 		}
@@ -214,19 +178,20 @@ func (m *Manager) Settings() settings.Settings {
 }
 
 // UpdateSettings validates, stores, and applies new settings. Site passwords
-// sent back as settings.Masked keep their stored value.
+// sent back as settings.Masked keep their stored value. It returns once every
+// magnet that may no longer connect has left the network.
 //
 // Folders picked in the GUI (ExtraRoots) widen destination confinement, so
 // clients may only remove them; AddExtraRoot adds one.
 func (m *Manager) UpdateSettings(ctx context.Context, s settings.Settings) error {
-	checkpoints, err := m.updateSettings(ctx, s)
+	blocked, err := m.updateSettings(ctx, s)
 	if err != nil {
 		return err
 	}
-	return waitForCheckpoints(ctx, checkpoints...)
+	return waitStopped(ctx, blocked...)
 }
 
-func (m *Manager) updateSettings(ctx context.Context, s settings.Settings) ([]<-chan struct{}, error) {
+func (m *Manager) updateSettings(ctx context.Context, s settings.Settings) ([]*job, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current := m.Settings()
@@ -235,10 +200,10 @@ func (m *Manager) updateSettings(ctx context.Context, s settings.Settings) ([]<-
 		s.TorrentUploadLimit = current.TorrentUploadLimit
 	}
 	s, err := s.Unmask(current)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", download.ErrInvalidSettings, err)
+	if err == nil {
+		err = s.ValidateHeaderEdits(current)
 	}
-	if err := s.ValidateHeaderEdits(current); err != nil {
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", download.ErrInvalidSettings, err)
 	}
 	kept := []string{}
@@ -266,7 +231,7 @@ func (m *Manager) AddExtraRoot(ctx context.Context, dir string) error {
 }
 
 // saveSettings validates, stores, and applies s. The caller holds m.mu.
-func (m *Manager) saveSettings(ctx context.Context, s settings.Settings) ([]<-chan struct{}, error) {
+func (m *Manager) saveSettings(ctx context.Context, s settings.Settings) ([]*job, error) {
 	if err := s.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", download.ErrInvalidSettings, err)
 	}
@@ -275,10 +240,10 @@ func (m *Manager) saveSettings(ctx context.Context, s settings.Settings) ([]<-ch
 	}
 	m.torrentUpload.SetLimit(rate.Limit(s.TorrentUploadLimit))
 	m.settings.Store(&s)
-	checkpoints := m.applySchedule(m.opts.Now())
+	blocked := m.applySchedule(m.opts.Now())
 	m.log.Info("settings updated")
 	m.signal()
-	return checkpoints, nil
+	return blocked, nil
 }
 
 func (m *Manager) Add(ctx context.Context, req download.Request) (download.Item, error) {
@@ -298,7 +263,7 @@ func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout 
 	if err := validateURL(rawURL); err != nil {
 		return invalid(err)
 	}
-	if err := validateOptions(&req.Priority, &req.Connections, &req.SpeedLimit); err != nil {
+	if err := validateOptions(req.Priority, req.Connections, req.SpeedLimit); err != nil {
 		return invalid(err)
 	}
 	for name, value := range req.Headers {
@@ -351,16 +316,13 @@ func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout 
 	}
 	// Two items sharing a destination would share .part files, and deleting
 	// one with its files would destroy the other's data.
-	view, err := m.reservationViewLocked(ctx)
-	if err != nil {
-		return download.Item{}, err
-	}
+	dir := filepath.Dir(destination)
 	if named {
-		destination, err = view.freeName(filepath.Dir(destination), filepath.Base(destination), "")
+		destination, err = m.reserved.freeName(dir, filepath.Base(destination), "")
 		if err != nil {
 			return download.Item{}, err
 		}
-	} else if other := view.owner(destination, ""); other != "" {
+	} else if other := m.reserved.owner(destination, resolveDir(dir), ""); other != "" {
 		return invalid(fmt.Errorf("destination %s is already used by download %s", destination, other))
 	}
 	item := download.Item{
@@ -373,916 +335,10 @@ func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout 
 	if err != nil || !created {
 		return download.Item{}, err
 	}
-	m.noteItemLocked(item)
+	m.commit(item, false)
 	m.log.Info("download added", "id", id)
-	m.publish(download.EventUpdated, item)
 	m.signal()
-	return item, nil
-}
-
-// Get returns a stored item with live progress applied.
-func (m *Manager) Get(ctx context.Context, id string) (download.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	item, err := m.repo.Get(ctx, id)
-	if err == nil {
-		m.applyLiveItemLocked(&item)
-	}
-	return item, err
-}
-
-// List returns stored items with live progress applied.
-func (m *Manager) List(ctx context.Context) ([]download.Item, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.listLocked(ctx)
-}
-
-// ListByStatus returns stored items matching any of the given statuses with
-// live progress applied, using the status index when the store supports it.
-func (m *Manager) ListByStatus(ctx context.Context, statuses ...download.Status) ([]download.Item, error) {
-	if len(statuses) == 0 {
-		return nil, nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var items []download.Item
-	for _, status := range statuses {
-		part, err := m.listByStatusLocked(ctx, status)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, part...)
-	}
-	m.applyLiveProgressLocked(items)
-	return items, nil
-}
-
-// ListSnapshot returns a list and its position in the same sequence as
-// published events. Consumers can discard delayed events covered by the list.
-func (m *Manager) ListSnapshot(ctx context.Context) ([]download.Item, int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	items, err := m.listLocked(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	m.sequence++
-	return items, m.sequence, nil
-}
-
-// HasPending reports whether any download is queued or running.
-func (m *Manager) HasPending(ctx context.Context) (bool, error) {
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		return m.queue.hasPending(ctx, vs)
-	}
-	items, err := m.List(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, item := range items {
-		if item.Status == download.StatusQueued || item.Status == download.StatusRunning {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// GetMany returns stored items for the given IDs with live progress applied.
-// Missing IDs are omitted.
-func (m *Manager) GetMany(ctx context.Context, ids []string) ([]download.Item, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		items, err := m.queue.getMany(ctx, vs, ids)
-		if err != nil {
-			return nil, err
-		}
-		m.applyLiveProgressLocked(items)
-		return items, nil
-	}
-	if batch, ok := m.repo.(batchGetStore); ok {
-		items, err := batch.GetPublicMany(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		m.applyLiveProgressLocked(items)
-		return items, nil
-	}
-	items := make([]download.Item, 0, len(ids))
-	for _, id := range ids {
-		item, err := m.repo.Get(ctx, id)
-		if errors.Is(err, download.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		m.applyLiveItemLocked(&item)
-		items = append(items, item)
-	}
-	return items, nil
-}
-
-func (m *Manager) listLocked(ctx context.Context) ([]download.Item, error) {
-	var items []download.Item
-	var err error
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		snap, err := m.queue.snapshot(ctx, vs)
-		if err != nil {
-			return nil, err
-		}
-		items = slices.Clone(snap.items)
-		m.applyLiveProgressLocked(items)
-		return items, nil
-	}
-	if pub, ok := m.repo.(publicListStore); ok {
-		items, err = pub.ListPublic(ctx)
-	} else {
-		items, err = m.repo.List(ctx)
-	}
-	if err != nil {
-		return nil, err
-	}
-	m.applyLiveProgressLocked(items)
-	return items, nil
-}
-
-func (m *Manager) noteItemLocked(item download.Item) {
-	m.noteDestinationLocked(item.ID, item.Destination)
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		m.queue.upsert(item, vs.QueueVersion())
-	}
-}
-
-func (m *Manager) noteItemsBatchLocked(items []download.Item) {
-	m.syncReservationLocked(func() {
-		for _, item := range items {
-			m.reservations.set(item.ID, item.Destination)
-		}
-	})
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		m.queue.upsertBatch(items, vs.QueueVersion())
-	}
-}
-
-func (m *Manager) noteDeletedLocked(id string) {
-	m.noteDestinationDeletedLocked(id)
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		m.queue.delete(id, vs.QueueVersion())
-	}
-}
-
-func (m *Manager) noteDeletedBatchLocked(ids []string) {
-	m.syncReservationLocked(func() {
-		for _, id := range ids {
-			m.reservations.remove(id)
-		}
-	})
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		m.queue.deleteBatch(ids, vs.QueueVersion())
-	}
-}
-
-func (m *Manager) applyLiveItemLocked(item *download.Item) {
-	if j := m.active[item.ID]; j != nil {
-		item.Completed, item.Total = j.progress()
-	}
-}
-
-func (m *Manager) applyLiveProgressLocked(items []download.Item) {
-	if len(m.active) == 0 {
-		return
-	}
-	for i := range items {
-		if j := m.active[items[i].ID]; j != nil {
-			items[i].Completed, items[i].Total = j.progress()
-		}
-	}
-}
-
-func (m *Manager) saveAndPublishLocked(ctx context.Context, item download.Item) error {
-	if err := m.repo.Update(ctx, item); err != nil {
-		return err
-	}
-	m.noteItemLocked(item)
-	m.publish(download.EventUpdated, item)
-	return nil
-}
-
-func (m *Manager) Pause(ctx context.Context, id string) error {
-	var checkpointDone <-chan struct{}
-	err := m.transition(ctx, id, false, func(item *download.Item) error {
-		if item.Status != download.StatusQueued && item.Status != download.StatusRunning {
-			return fmt.Errorf("%w: cannot pause a %s download", ErrInvalidTransition, item.Status)
-		}
-		if j, ok := m.active[item.ID]; ok {
-			checkpointDone = j.checkpointDone
-			item.Completed, item.Total = j.progress()
-		}
-		item.Status = download.StatusPaused
-		item.Phase = ""
-		item.Error, item.Failure = "", ""
-		return nil
-	})
-	if err != nil || checkpointDone == nil {
-		return err
-	}
-	return waitForCheckpoints(ctx, checkpointDone)
-}
-func (m *Manager) Resume(ctx context.Context, id string) error {
-	return m.requeue(ctx, id, download.StatusPaused)
-}
-
-func (m *Manager) Retry(ctx context.Context, id string) error {
-	return m.requeue(ctx, id, download.StatusFailed)
-}
-
-// Update changes download options or queues a stopped download with a
-// refreshed source. A new speed limit applies to active downloads at once.
-func (m *Manager) Update(ctx context.Context, id string, p download.Patch) error {
-	var priority, conns int
-	var limit int64
-	if p.Priority != nil {
-		priority = *p.Priority
-	}
-	if p.Connections != nil {
-		conns = *p.Connections
-	}
-	if p.SpeedLimit != nil {
-		limit = *p.SpeedLimit
-	}
-	if err := validateOptions(&priority, &conns, &limit); err != nil {
-		return fmt.Errorf("%w: %w", download.ErrInvalidDownload, err)
-	}
-	if p.Headers != nil {
-		for name, value := range *p.Headers {
-			if err := settings.ValidateHeader(name, value); err != nil {
-				return fmt.Errorf("%w: %w", download.ErrInvalidDownload, err)
-			}
-		}
-	}
-	var rawURL string
-	if p.URL != nil {
-		rawURL = strings.TrimSpace(*p.URL)
-		if err := validateURL(rawURL); err != nil {
-			return fmt.Errorf("%w: %w", download.ErrInvalidDownload, err)
-		}
-	}
-	m.mu.Lock()
-	err := m.transitionLocked(ctx, id, p.URL != nil || p.Headers != nil, func(item *download.Item) error {
-		if item.SourceKind == download.SourceMagnet && (p.URL != nil || p.Headers != nil || p.Connections != nil || p.SpeedLimit != nil) {
-			return fmt.Errorf("%w: only priority and direct-connection consent can be changed on a magnet download", download.ErrInvalidDownload)
-		}
-		if p.DirectConnectionAllowed != nil {
-			if item.SourceKind != download.SourceMagnet {
-				return fmt.Errorf("%w: direct-connection consent applies only to magnet downloads", download.ErrInvalidDownload)
-			}
-			item.DirectConnectionAllowed = *p.DirectConnectionAllowed
-			item.Phase = queuedMagnetPhase(*item, netproxy.Effective(m.Settings().Proxy))
-		}
-		if p.URL != nil {
-			if _, active := m.active[id]; active {
-				return ErrActive
-			}
-			if item.Status != download.StatusFailed && item.Status != download.StatusPaused {
-				return fmt.Errorf("%w: cannot refresh the source of a %s download", ErrInvalidTransition, item.Status)
-			}
-			item.URL = rawURL
-			item.Headers = nil
-			item.Recovery = download.RecoveryValidateSource
-			item.Status = download.StatusQueued
-			item.Error, item.Failure = "", ""
-		}
-		if p.Priority != nil {
-			item.Priority = priority
-		}
-		if p.Connections != nil {
-			item.Connections = conns
-		}
-		if p.SpeedLimit != nil {
-			item.SpeedLimit = limit
-		}
-		if p.Headers != nil {
-			item.Headers = *p.Headers
-		}
-		if p.URL != nil || p.Headers != nil {
-			item.WebsiteSession = nil
-			item.WebsiteSessionUnavailable = false
-		}
-		return nil
-	})
-	var checkpoint <-chan struct{}
-	if err == nil && p.DirectConnectionAllowed != nil && !*p.DirectConnectionAllowed {
-		if j := m.active[id]; j != nil && magnetProxyBlocked(j.item, netproxy.Effective(m.Settings().Proxy)) {
-			j.cancel()
-			checkpoint = j.checkpointDone
-		}
-	}
-	m.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	m.signal()
-	if checkpoint != nil {
-		return waitForCheckpoints(ctx, checkpoint)
-	}
-	return nil
-}
-
-func (m *Manager) requeue(ctx context.Context, id string, from download.Status) error {
-	err := m.transition(ctx, id, false, func(item *download.Item) error {
-		if item.DuplicateOf != "" {
-			return fmt.Errorf("%w: %s", ErrInvalidTransition, item.Error)
-		}
-		if item.Status != from {
-			return fmt.Errorf("%w: expected a %s download, got %s", ErrInvalidTransition, from, item.Status)
-		}
-		if item.Recovery == download.RecoveryRestartRequired {
-			return download.ErrRestartRequired
-		}
-		// A paused runner may still be shutting down; requeueing now would let
-		// the scheduler start a second runner against the same destination.
-		if _, ok := m.active[item.ID]; ok {
-			return ErrActive
-		}
-		item.Status = download.StatusQueued
-		item.Phase = queuedMagnetPhase(*item, netproxy.Effective(m.Settings().Proxy))
-		item.Error, item.Failure = "", ""
-		return nil
-	})
-	if err == nil {
-		m.signal()
-	}
-	return err
-}
-
-// Restart discards partial data only when a refreshed source could not be
-// resumed safely. It keeps the task's source and destination.
-func (m *Manager) Restart(ctx context.Context, id string) error {
-	err := m.transition(ctx, id, false, func(item *download.Item) error {
-		if _, active := m.active[id]; active {
-			return ErrActive
-		}
-		if item.Status != download.StatusFailed || item.Recovery != download.RecoveryRestartRequired {
-			return fmt.Errorf("%w: this download does not require a restart", ErrInvalidTransition)
-		}
-		if _, err := confine(m.allowedRoots(), item.Destination); err != nil {
-			return err
-		}
-		if err := m.discardPartial(*item); err != nil {
-			return err
-		}
-		item.Completed, item.Total = 0, 0
-		item.Status = download.StatusQueued
-		item.Error, item.Failure = "", ""
-		item.Recovery = ""
-		return nil
-	})
-	if err == nil {
-		m.signal()
-	}
-	return err
-}
-
-func (m *Manager) discardPartial(item download.Item) error {
-	if item.SourceKind == download.SourceMagnet {
-		return nil
-	}
-	return m.runner.Discard(download.Spec{URL: item.URL, Destination: item.Destination, ResumeKey: item.ID})
-}
-
-// transition applies change to the stored item under the manager lock, then
-// persists and publishes it.
-func (m *Manager) transition(ctx context.Context, id string, withHeaders bool, change func(*download.Item) error) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.transitionLocked(ctx, id, withHeaders, change)
-}
-
-func (m *Manager) transitionLocked(ctx context.Context, id string, withHeaders bool, change func(*download.Item) error) error {
-	item, err := m.repo.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	m.applyLiveItemLocked(&item)
-	if err := change(&item); err != nil {
-		return err
-	}
-	item.UpdatedAt = m.opts.Now().UTC()
-	save := m.repo.Update
-	if withHeaders {
-		save = m.repo.UpdateWithHeaders
-	}
-	if err := save(ctx, item); err != nil {
-		return err
-	}
-	m.noteItemLocked(item)
-	if j := m.active[id]; j != nil {
-		if item.Status == download.StatusPaused && j.item.Status != download.StatusPaused {
-			j.item.Status = download.StatusPaused
-			j.cancel()
-		}
-		if j.item.SpeedLimit != item.SpeedLimit {
-			j.limiter.SetLimit(limitOf(item.SpeedLimit))
-		}
-		j.item.Priority, j.item.Connections, j.item.SpeedLimit = item.Priority, item.Connections, item.SpeedLimit
-		j.item.DirectConnectionAllowed = item.DirectConnectionAllowed
-	}
-	m.publish(download.EventUpdated, item)
-	return nil
-}
-
-// Delete removes a download whose runner has stopped. With removeFiles it also
-// discards partial state and, for completed downloads only, the destination
-// file; a failed item's destination may be a pre-existing user file and is
-// never touched.
-func (m *Manager) Delete(ctx context.Context, id string, removeFiles bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	item, err := m.repo.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	// A row can read "running" with no runner after a failed store write;
-	// only a live runner blocks deletion.
-	if _, ok := m.active[id]; ok {
-		return ErrActive
-	}
-	if removeFiles && hasMagnetPublication(item) {
-		if err := m.recoverMagnetPublication(ctx, &item); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidTransition, err)
-		}
-	}
-	if err := m.repo.Delete(ctx, id); err != nil {
-		return err
-	}
-	m.noteDeletedLocked(id)
-	delete(m.retryAt, id)
-	m.publish(download.EventDeleted, item)
-	m.log.Info("download deleted", "id", id, "removeFiles", removeFiles)
-	if !removeFiles {
-		return nil
-	}
-	if item.SourceKind == download.SourceMagnet {
-		return m.removeMagnetFiles(ctx, item)
-	}
-	// Re-check confinement: a symlinked ancestor may have changed since Add.
-	if _, err := confine(m.allowedRoots(), item.Destination); err != nil {
-		return &fileCleanupError{context: "download deleted, but its files were kept", cause: err}
-	}
-	errs := []error{m.discardPartial(item)}
-	if item.Status == download.StatusCompleted {
-		if err := os.Remove(item.Destination); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	if err := errors.Join(errs...); err != nil {
-		return &fileCleanupError{context: "download deleted, but removing its files failed", cause: err}
-	}
-	return nil
-}
-
-// fileCleanupError occurs after the download record has been removed.
-type fileCleanupError struct {
-	context string
-	cause   error
-}
-
-func (e *fileCleanupError) Error() string { return e.context + ": " + e.cause.Error() }
-func (e *fileCleanupError) Unwrap() error { return e.cause }
-
-// Run schedules downloads until ctx is canceled, then cancels every runner and
-// waits for them to record their final state before returning.
-func (m *Manager) Run(ctx context.Context) {
-	m.requeueOrphans(ctx)
-	ticker := time.NewTicker(m.opts.FlushInterval)
-	defer ticker.Stop()
-	m.signal()
-	for {
-		select {
-		case <-ctx.Done():
-			m.stopAll()
-			m.wg.Wait()
-			return
-		case <-ticker.C:
-			m.flush(ctx)
-			m.requeueOrphans(ctx)
-			m.mu.Lock()
-			m.applySchedule(m.opts.Now())
-			m.mu.Unlock()
-			m.schedule(ctx)
-		case <-m.progressWake:
-			m.publishProgress()
-		case <-m.wake:
-			m.schedule(ctx)
-		}
-	}
-}
-
-// requeueOrphans requeues rows marked running that have no runner: rows a
-// crashed process left behind, and rows whose final store write failed.
-func (m *Manager) requeueOrphans(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	items, err := m.listByStatusLocked(ctx, download.StatusRunning)
-	if err != nil {
-		m.log.Error("list downloads for recovery", "err", err)
-		return
-	}
-	for _, item := range items {
-		if _, ok := m.active[item.ID]; ok || item.Status != download.StatusRunning {
-			continue
-		}
-		if hasMagnetPublication(item) {
-			if err := m.retryMagnetPublication(ctx, item); err != nil {
-				m.log.Error("recover magnet publication", "id", item.ID, "err", err)
-			}
-			continue
-		}
-		item.Status = download.StatusQueued
-		item.Phase = queuedMagnetPhase(item, netproxy.Effective(m.Settings().Proxy))
-		item.UpdatedAt = m.opts.Now().UTC()
-		if err := m.saveAndPublishLocked(ctx, item); err != nil {
-			m.log.Error("requeue interrupted download", "id", item.ID, "err", err)
-			continue
-		}
-		m.log.Info("requeued interrupted download", "id", item.ID)
-	}
-}
-
-func (m *Manager) listByStatusLocked(ctx context.Context, status download.Status) ([]download.Item, error) {
-	if vs, ok := m.repo.(versionedQueueStore); ok {
-		return m.queue.byStatusItems(ctx, vs, status)
-	}
-	if indexed, ok := m.repo.(statusListStore); ok {
-		return indexed.ListByStatus(ctx, status)
-	}
-	items, err := m.repo.List(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := items[:0]
-	for _, item := range items {
-		if item.Status == status {
-			out = append(out, item)
-		}
-	}
-	return out, nil
-}
-
-func (m *Manager) listActiveMagnetsLocked(ctx context.Context) ([]download.Item, error) {
-	if indexed, ok := m.repo.(activeMagnetStore); ok {
-		return indexed.ListActiveMagnets(ctx)
-	}
-	return m.repo.List(ctx)
-}
-
-// applySchedule sets the global speed limit in force at now and stops
-// running downloads when the queue window closes; they return to the queue.
-// The caller holds m.mu.
-func (m *Manager) applySchedule(now time.Time) []<-chan struct{} {
-	s := m.Settings()
-	m.global.SetLimit(limitOf(s.SpeedLimitAt(now)))
-	if len(m.active) == 0 {
-		return nil
-	}
-	queueOpen := s.QueueOpen(now)
-	var proxyChecked, proxyActive bool
-	var checkpoints []<-chan struct{}
-	for id, j := range m.active {
-		if j.item.Status != download.StatusRunning {
-			continue
-		}
-		if j.item.SourceKind == download.SourceMagnet {
-			if !proxyChecked {
-				proxyActive = netproxy.Effective(s.Proxy)
-				proxyChecked = true
-			}
-			if magnetProxyBlocked(j.item, proxyActive) {
-				j.cancel()
-				checkpoints = append(checkpoints, j.checkpointDone)
-				continue
-			}
-		}
-		if !queueOpen {
-			m.log.Info("queue window closed; stopping download", "id", id)
-			j.cancel()
-		}
-	}
-	return checkpoints
-}
-
-// schedule starts queued downloads, highest priority first and then in the
-// order they were added, while the queue window is open, capacity remains,
-// and their host has connections to spare.
-func (m *Manager) schedule(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	queued, err := m.listByStatusLocked(ctx, download.StatusQueued) // ordered by creation
-	if err != nil {
-		m.log.Error("list downloads for scheduling", "err", err)
-		return
-	}
-	if len(queued) == 0 {
-		return
-	}
-	sort.SliceStable(queued, func(a, b int) bool { return queued[a].Priority > queued[b].Priority })
-
-	s, now := m.Settings(), m.opts.Now()
-	var proxyChecked, proxyActive bool
-	for i, item := range queued {
-		if item.SourceKind != download.SourceMagnet {
-			continue
-		}
-		if hasMagnetPublication(item) {
-			if err := m.recoverQueuedMagnetPublication(ctx, item.ID); err != nil {
-				m.log.Error("recover queued magnet publication", "id", item.ID, "err", err)
-			}
-			continue
-		}
-		if !proxyChecked {
-			proxyActive = netproxy.Effective(s.Proxy)
-			proxyChecked = true
-		}
-		if phase := queuedMagnetPhase(item, proxyActive); phase != item.Phase {
-			item.Phase = phase
-			item.UpdatedAt = now.UTC()
-			queued[i] = item
-			if err := m.saveAndPublishLocked(ctx, item); err != nil {
-				m.log.Error("record magnet proxy phase", "id", item.ID, "err", err)
-			}
-		}
-	}
-	if !s.QueueOpen(now) {
-		return
-	}
-	for _, item := range queued {
-		if item.Phase == download.PhaseProxyBlocked {
-			continue
-		}
-		if len(m.active) >= s.MaxConcurrent {
-			return
-		}
-		if err := m.start(ctx, item.ID, s, now); err != nil {
-			// Retried on the next tick rather than in a hot loop.
-			m.log.Error("start download", "id", item.ID, "err", err)
-			return
-		}
-	}
-}
-
-// start launches a queued download if its host has connections to spare.
-// The caller holds m.mu.
-func (m *Manager) start(ctx context.Context, id string, s settings.Settings, now time.Time) error {
-	if _, ok := m.active[id]; ok {
-		return nil
-	}
-	if at, ok := m.retryAt[id]; ok && now.Before(at) {
-		return nil
-	}
-	item, err := m.repo.Get(ctx, id)
-	if errors.Is(err, download.ErrNotFound) {
-		return nil // deleted since the listing
-	}
-	if err != nil {
-		return err
-	}
-	if item.Status != download.StatusQueued {
-		return nil
-	}
-	if hasMagnetPublication(item) {
-		return nil // The local move is handled ahead of network scheduling.
-	}
-	if item.SourceKind == download.SourceMagnet {
-		return m.startMagnet(ctx, item, s, now)
-	}
-	// Four downloads at eight connections each must not become 32 sockets
-	// against one server: each takes what is left of its host's cap.
-	host := hostOf(item.URL)
-	conns := min(s.ConnectionsFor(host, item.Connections), s.HostConnectionsFor(host)-m.hostConns[host])
-	if conns < 1 {
-		return nil
-	}
-	delete(m.retryAt, id)
-	item.UpdatedAt = now.UTC()
-	if item.WebsiteSessionUnavailable || (item.WebsiteSession != nil && !item.WebsiteSession.Usable(now)) {
-		item.Status = download.StatusFailed
-		item.Failure = download.FailureAuthorization
-		item.Error = "The website session is no longer available. " + websiteSessionRecovery
-		return m.saveAndPublishLocked(ctx, item)
-	}
-	// Re-check confinement: a symlinked ancestor may have changed since Add.
-	if _, err := confine(m.allowedRoots(), item.Destination); err != nil {
-		item.Status = download.StatusFailed
-		item.Error = err.Error()
-		item.Failure = classifyFailure(err)
-		return m.saveAndPublishLocked(ctx, item)
-	}
-	item.Status = download.StatusRunning
-	item.Error, item.Failure = "", ""
-	if err := m.repo.Update(ctx, item); err != nil {
-		return err
-	}
-	m.noteItemLocked(item)
-	workCtx, cancel := context.WithCancel(ctx)
-	j := &job{cancel: cancel, item: item, host: host, conns: conns, limiter: rate.NewLimiter(limitOf(item.SpeedLimit), limiterBurst)}
-	j.completed.Store(item.Completed)
-	j.total.Store(item.Total)
-	headers := m.headers(host, item.Headers)
-	if item.WebsiteSession != nil {
-		item.WebsiteSession.Apply(headers)
-	}
-	spec := download.Spec{
-		URL: item.URL, Destination: item.Destination, Connections: conns,
-		Headers: headers, Checksum: item.Checksum,
-		ResumeKey: item.ID, ValidateSource: item.Recovery == download.RecoveryValidateSource,
-		Limiters: []*rate.Limiter{m.global, j.limiter},
-	}
-	m.active[id] = j
-	m.hostConns[host] += conns
-	m.wg.Add(1)
-	m.log.Info("download started", "id", id, "connections", conns)
-	m.publish(download.EventUpdated, item)
-	go m.run(workCtx, j, spec)
-	return nil
-}
-
-func (m *Manager) run(ctx context.Context, j *job, spec download.Spec) {
-	defer m.wg.Done()
-	err := m.runner.Download(ctx, spec, func(p download.Progress) {
-		j.completed.Store(p.Completed)
-		j.total.Store(p.Total)
-		select {
-		case m.progressWake <- struct{}{}:
-		default:
-		}
-	})
-	canceled := ctx.Err() != nil
-	j.cancel()
-	m.finish(j, err, canceled)
-}
-
-func (m *Manager) finish(j *job, runErr error, canceled bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	id := j.item.ID
-	delete(m.active, id)
-	if j.conns > 0 {
-		if m.hostConns[j.host] -= j.conns; m.hostConns[j.host] <= 0 {
-			delete(m.hostConns, j.host)
-		}
-	}
-	defer m.signal()
-
-	item, err := m.repo.Get(context.Background(), id)
-	if err != nil {
-		m.log.Error("load finished download", "id", id, "err", err)
-		return
-	}
-	if item.SourceKind == download.SourceMagnet && item.Status == download.StatusCompleted {
-		return // Publication already committed and emitted completion.
-	}
-	if item.DuplicateOf != "" {
-		return // Alias reconciliation already recorded this task's terminal state.
-	}
-	item.Completed, item.Total = j.progress()
-	item.UpdatedAt = m.opts.Now().UTC()
-	item.Phase = ""
-	switch {
-	case runErr == nil:
-		// Checked first: a Pause that raced the final rename must not hide a
-		// finished file, which a later Resume would reject as already existing.
-		item.Status = download.StatusCompleted
-		item.Error, item.Failure = "", ""
-		item.Recovery = ""
-		item.WebsiteSession = nil
-		item.WebsiteSessionUnavailable = false
-		if item.Total > 0 {
-			item.Completed = item.Total
-		} else {
-			item.Total = item.Completed
-		}
-	case item.Status != download.StatusRunning:
-		// Paused while running: keep the user's status, record final bytes.
-	case errors.Is(runErr, download.ErrDestinationBusy):
-		item.Status = download.StatusQueued
-		m.retryAt[id] = m.opts.Now().Add(busyRetryDelay)
-	case canceled:
-		// Service shutdown or a closing queue window: resume later.
-		item.Status = download.StatusQueued
-	default:
-		item.Status = download.StatusFailed
-		item.Error = taskDiagnostic(runErr)
-		var outputErr *magnetOutputError
-		if errors.As(runErr, &outputErr) {
-			item.Error = outputErr.Error()
-		}
-		item.Failure = classifyFailure(runErr)
-		if j.item.WebsiteSession != nil && item.Failure == download.FailureAuthorization {
-			item.Error += ". The website session may have expired. " + websiteSessionRecovery
-		}
-		if errors.Is(runErr, download.ErrRestartRequired) {
-			item.Recovery = download.RecoveryRestartRequired
-		}
-	}
-	if item.Status == download.StatusQueued && item.SourceKind == download.SourceMagnet {
-		item.Phase = queuedMagnetPhase(item, netproxy.Effective(m.Settings().Proxy))
-	}
-	if err := m.recordRunResult(context.Background(), item); err != nil {
-		// The row stays "running"; requeueOrphans recovers it on the next tick.
-		m.log.Error("record finished download", "id", id, "status", item.Status, "err", err)
-		return
-	}
-	m.log.Info("download stopped", "id", id, "status", item.Status, "completed", item.Completed, "total", item.Total, "failure", item.Failure)
-}
-
-// recordRunResult is called under m.mu when a transfer stops or a pending
-// publication completes. Later edits to the task publish ordinary updates.
-func (m *Manager) recordRunResult(ctx context.Context, item download.Item) error {
-	save := m.repo.Update
-	completed := item.Status == download.StatusCompleted
-	if completed && item.SourceKind == download.SourceMagnet {
-		save = m.saveMagnetCheckpoint
-	}
-	if err := save(ctx, item); err != nil {
-		return err
-	}
-	m.noteItemLocked(item)
-	m.publishEvent(download.Event{Type: download.EventUpdated, Item: item, TaskCompleted: completed})
-	return nil
-}
-
-// publishProgress coalesces engine progress reports into one event per
-// running download whose byte counts changed.
-func (m *Manager) publishProgress() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, j := range m.active {
-		completed, total := j.progress()
-		if j.item.Status != download.StatusRunning || (completed == j.item.Completed && total == j.item.Total) {
-			continue
-		}
-		j.item.Completed, j.item.Total = completed, total
-		m.publish(download.EventProgress, j.item)
-	}
-}
-
-// flush persists live progress of running downloads. UpdateProgress is
-// conditional on the running status, so it may run outside the lock.
-// ponytail: a flush racing Pause→Resume can briefly store older bytes; the
-// next flush corrects them.
-func (m *Manager) flush(ctx context.Context) {
-	type pending struct {
-		id               string
-		completed, total int64
-	}
-	m.mu.Lock()
-	batch := make([]pending, 0, len(m.active))
-	for id, j := range m.active {
-		if j.item.Status == download.StatusRunning {
-			completed, total := j.progress()
-			batch = append(batch, pending{id, completed, total})
-		}
-	}
-	m.mu.Unlock()
-	for _, p := range batch {
-		if err := m.repo.UpdateProgress(ctx, p.id, p.completed, p.total); err != nil {
-			m.log.Error("flush download progress", "id", p.id, "err", err)
-		}
-	}
-}
-
-func (m *Manager) stopAll() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, j := range m.active {
-		j.cancel()
-	}
-}
-
-func (m *Manager) signal() {
-	select {
-	case m.wake <- struct{}{}:
-	default:
-	}
-}
-
-// The caller holds m.mu, so snapshots and events share one order.
-func (m *Manager) publish(eventType download.EventType, item download.Item) {
-	m.publishEvent(download.Event{Type: eventType, Item: item})
-}
-
-func (m *Manager) publishEvent(event download.Event) {
-	m.sequence++
-	event.Sequence = m.sequence
-	m.opts.Publish(event)
+	return m.tasks[id].item, nil
 }
 
 func validateURL(rawURL string) error {
@@ -1297,13 +353,13 @@ func validateURL(rawURL string) error {
 }
 
 // validateOptions checks per-download options, clamping nothing.
-func validateOptions(priority, conns *int, speedLimit *int64) error {
+func validateOptions(priority, conns int, speedLimit int64) error {
 	switch {
-	case *priority < download.PriorityLow || *priority > download.PriorityHigh:
+	case priority < download.PriorityLow || priority > download.PriorityHigh:
 		return fmt.Errorf("priority must be %d, %d, or %d", download.PriorityLow, download.PriorityNormal, download.PriorityHigh)
-	case *conns < 0 || *conns > settings.MaxConnections:
+	case conns < 0 || conns > settings.MaxConnections:
 		return fmt.Errorf("connections must be in [1, %d], or 0 for the default", settings.MaxConnections)
-	case *speedLimit < 0:
+	case speedLimit < 0:
 		return errors.New("speed limit cannot be negative")
 	}
 	return nil

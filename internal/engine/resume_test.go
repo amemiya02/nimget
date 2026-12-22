@@ -3,8 +3,10 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -168,5 +170,54 @@ func TestWorkStealingOvercomesASlowConnection(t *testing.T) {
 	}
 	if elapsed := time.Since(began); elapsed > 8*time.Second {
 		t.Fatalf("download took %v; the slow connection was not worked around", elapsed)
+	}
+}
+
+// Checkpoints sync the disk, so a download that receives nothing writes none.
+func TestStalledDownloadWritesNoCheckpoints(t *testing.T) {
+	const sent = 100 << 10
+	data := randomData(t, 1<<20)
+	srv := &fileServer{data: data, etag: `"v1"`}
+	srv.fault = func(w http.ResponseWriter, r *http.Request, start, end, n int64) bool {
+		if !isRange(r) {
+			return false
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(data[start : start+sent])
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		return true
+	}
+	server := srv.start(t)
+	cfg := testConfig()
+	cfg.StallTimeout = time.Minute
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	done := make(chan error, 1)
+	go func() { done <- e.Download(ctx, server.URL, dest, nil) }()
+	defer func() { cancel(); <-done }()
+
+	meta := dest + ".part.meta"
+	want := int64(len(data) - cfg.Connections*sent)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if cp, err := readCheckpoint(meta); err == nil && totalSize(cp.Remaining) == want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the received bytes were never checkpointed")
+		}
+	}
+	before, err := os.Stat(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * cfg.CheckpointInterval)
+	if after, err := os.Stat(meta); err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("checkpoint rewritten without new bytes (stat error %v)", err)
 	}
 }

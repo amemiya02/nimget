@@ -133,7 +133,7 @@ func systemSettings() *settings {
 				defer sys.refreshing.Store(false)
 				s, err := readSystem()
 				if err != nil {
-					s = nil
+					s = c.s // connecting directly would bypass the user's proxy
 				}
 				sys.cached.Store(&cachedSystem{s: s, at: time.Now()})
 			}()

@@ -10,12 +10,11 @@ const sites = get("capture-sites");
 const types = get("capture-types");
 const save = get("capture-save");
 const settingsResult = get("capture-settings-result");
-const result = get("capture-result");
 
 for (const [id, key] of [
-  ["capture-settings-title", "captureSettingsTitle"],
   ["capture-enabled-label", "captureEnabled"],
   ["capture-help", "captureHelp"],
+  ["capture-exclusions", "captureExclusions"],
   ["capture-sites-label", "captureSites"],
   ["capture-sites-help", "captureSitesHelp"],
   ["capture-types-label", "captureTypes"],
@@ -23,25 +22,24 @@ for (const [id, key] of [
   ["capture-save", "captureSave"],
 ]) get(id).textContent = t(key);
 
-async function initialize() {
-  try {
-    const settings = await readCaptureSettings();
-    enabled.checked = settings.enabled;
-    sites.value = settings.sites.join("\n");
-    types.value = settings.types.join(", ");
-    save.disabled = false;
-  } catch {
-    settingsResult.textContent = t("captureSettingsFailed");
-  }
+function render(settings) {
+  enabled.checked = settings.enabled;
+  sites.value = settings.sites.join("\n");
+  types.value = settings.types.join(", ");
+  // The count tells that some downloads stay with the browser.
+  const count = settings.sites.length + settings.types.length;
+  get("capture-exclusions").textContent = t("captureExclusions") + (count > 0 ? ` (${count})` : "");
 }
 
-async function store(settings) {
-  settingsResult.textContent = "";
+async function store(changes) {
+  setText(settingsResult, "");
   try {
+    const settings = { ...await readCaptureSettings(), ...changes };
     await chrome.storage.local.set({ [captureSettingsKey]: settings });
-    settingsResult.textContent = t("captureSettingsSaved");
+    return settings;
   } catch {
-    settingsResult.textContent = t("captureSettingsFailed");
+    setText(settingsResult, t("captureSettingsFailed"));
+    return null;
   }
 }
 
@@ -51,8 +49,7 @@ for (const input of [sites, types]) {
 
 // The switch takes effect at once; exclusions are saved with the button.
 enabled.addEventListener("change", async () => {
-  const settings = await readCaptureSettings();
-  await store({ ...settings, enabled: enabled.checked });
+  if (!await store({ enabled: enabled.checked })) enabled.checked = !enabled.checked;
 });
 
 form.addEventListener("submit", async (event) => {
@@ -63,16 +60,23 @@ form.addEventListener("submit", async (event) => {
   types.setCustomValidity(typeExclusions ? "" : t("captureInvalidTypes"));
   if (!form.reportValidity()) return;
   save.disabled = true;
-  await store({ enabled: enabled.checked, sites: websiteExclusions, types: typeExclusions });
+  const saved = await store({ sites: websiteExclusions, types: typeExclusions });
+  if (saved) {
+    render(saved);
+    setText(settingsResult, t("captureSettingsSaved"));
+  }
   save.disabled = false;
 });
 
 function renderResult(message) {
-  setText(result, message ? t(message) : "");
+  setText(get("capture-result"), message ? t(message) : "");
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[captureResultKey]) renderResult(changes[captureResultKey].newValue);
 });
-void initialize();
 void chrome.storage.local.get(captureResultKey).then((stored) => renderResult(stored[captureResultKey]), () => {});
+void readCaptureSettings().then((settings) => {
+  render(settings);
+  save.disabled = false;
+}, () => setText(settingsResult, t("captureSettingsUnreadable")));

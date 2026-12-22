@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -46,6 +47,7 @@ func (r *Runner) Download(ctx context.Context, spec download.Spec, progress func
 		cfg.ResumeKey = spec.ResumeKey
 	}
 	cfg.ValidateSource = spec.ValidateSource
+	cfg.KnownSize = cmp.Or(spec.KnownSize, -1)
 	cfg.Limiters = spec.Limiters
 	e, err := New(cfg)
 	if err != nil {
@@ -53,7 +55,8 @@ func (r *Runner) Download(ctx context.Context, spec download.Spec, progress func
 	}
 	err = e.Download(ctx, spec.URL, spec.Destination, func(current Progress) {
 		// A failed or canceled probe has not inspected the saved bytes yet.
-		if progress != nil && !(spec.ValidateSource && current == (Progress{Total: -1})) {
+		resuming := spec.ValidateSource || spec.KnownSize != 0
+		if progress != nil && !(resuming && current == (Progress{Total: -1})) {
 			progress(current)
 		}
 	})
@@ -82,5 +85,5 @@ func (r *Runner) Discard(spec download.Spec) error {
 		return err
 	}
 	defer release()
-	return removePartial(spec.Destination+".part", spec.Destination+".part.meta", identity)
+	return removePartial(spec.Destination+".part", spec.Destination+".part.meta", identity, false)
 }

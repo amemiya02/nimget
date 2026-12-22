@@ -51,7 +51,7 @@ export default function BrowserPairings() {
       {!error && !records && <p className="muted">{t("common.loading")}</p>}
       {records?.length === 0 && <p className="muted" role="status">{t("pairing.disconnected")}</p>}
       {!!records?.length && (
-        <ul className="pairing-list">
+        <ul>
           {records.map((record) => (
             <PairingRow key={record.id} record={record} onChanged={() => refresh((value) => value + 1)} />
           ))}
@@ -87,7 +87,7 @@ function PairingRow({ record, onChanged }: { record: Pairing; onChanged: () => v
   }
 
   return (
-    <li className="set-group pairing-row" ref={row} tabIndex={-1}>
+    <li className="pairing-row" ref={row} tabIndex={-1}>
       <div className="set-row">
         <div className="set-text">
           <span className="set-label">{record.browser === "edge" ? "Microsoft Edge" : "Google Chrome"}</span>

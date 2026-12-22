@@ -22,7 +22,7 @@ If the site rejects the session or NimGet cannot recover it, sign in again and s
 
 ## Automatic capture
 
-Automatic capture is on as soon as the extension is installed and paired. When you start a download in the browser, the extension sends its link to NimGet with the website's cookies and removes the browser download after NimGet returns a durable task receipt. Turn it off, or add exclusions, under **Automatic capture** in the extension popup.
+Automatic capture is on as soon as the extension is installed and paired. When you start a download in the browser, the extension sends its link to NimGet with the website's cookies and removes the browser download after NimGet returns a durable task receipt. Turn it off with **Send browser downloads to NimGet** in the extension popup, or keep some downloads in the browser with **Exclusions** below it.
 
 Enter excluded hostnames to keep downloads to or from those sites in the browser. Each entry includes its subdomains. For file-type exclusions, enter extensions such as `.iso` and `.tar.gz`. The extension checks the URL filename and the name provided by the browser. Settings are stored in the current browser profile.
 

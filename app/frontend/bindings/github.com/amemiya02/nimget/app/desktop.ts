@@ -136,18 +136,12 @@ export function ImportQueue(): $CancellablePromise<$models.ImportResult> {
     });
 }
 
-export function List(): $CancellablePromise<download$0.Item[]> {
-    return $Call.ByID(507861228).then(($result: any) => {
-        return $$createType8($result);
-    });
-}
-
 /**
  * MissingDownloadFiles checks the recorded destinations of completed tasks.
  */
 export function MissingDownloadFiles(ids: string[]): $CancellablePromise<{ [_ in string]?: $models.MissingDownloadFile }> {
     return $Call.ByID(4018769643, ids).then(($result: any) => {
-        return $$createType10($result);
+        return $$createType9($result);
     });
 }
 
@@ -163,7 +157,7 @@ export function Open(id: string): $CancellablePromise<void> {
  */
 export function ParseCurl(command: string): $CancellablePromise<download$0.Request> {
     return $Call.ByID(3295307761, command).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType10($result);
     });
 }
 
@@ -195,7 +189,7 @@ export function PickDirectory(): $CancellablePromise<string> {
 
 export function QueueSnapshot(): $CancellablePromise<$models.QueueSnapshot> {
     return $Call.ByID(546300731).then(($result: any) => {
-        return $$createType12($result);
+        return $$createType11($result);
     });
 }
 
@@ -242,7 +236,7 @@ export function RevokeExtensionPairing(id: string): $CancellablePromise<void> {
 
 export function SaveSettings(s: settings$0.Settings): $CancellablePromise<settings$0.Settings> {
     return $Call.ByID(884926860, s).then(($result: any) => {
-        return $$createType13($result);
+        return $$createType12($result);
     });
 }
 
@@ -271,13 +265,13 @@ export function SetWhenDone(action: string): $CancellablePromise<void> {
 
 export function Settings(): $CancellablePromise<settings$0.Settings> {
     return $Call.ByID(3894829833).then(($result: any) => {
-        return $$createType13($result);
+        return $$createType12($result);
     });
 }
 
 export function State(): $CancellablePromise<$models.State> {
     return $Call.ByID(3152233241).then(($result: any) => {
-        return $$createType14($result);
+        return $$createType13($result);
     });
 }
 
@@ -301,10 +295,9 @@ const $$createType4 = $Create.Array($Create.Any);
 const $$createType5 = pairing$0.Record.createFrom;
 const $$createType6 = $Create.Array($$createType5);
 const $$createType7 = $models.ImportResult.createFrom;
-const $$createType8 = $Create.Array($$createType0);
-const $$createType9 = $models.MissingDownloadFile.createFrom;
-const $$createType10 = $Create.Map($Create.Any, $$createType9);
-const $$createType11 = download$0.Request.createFrom;
-const $$createType12 = $models.QueueSnapshot.createFrom;
-const $$createType13 = settings$0.Settings.createFrom;
-const $$createType14 = $models.State.createFrom;
+const $$createType8 = $models.MissingDownloadFile.createFrom;
+const $$createType9 = $Create.Map($Create.Any, $$createType8);
+const $$createType10 = download$0.Request.createFrom;
+const $$createType11 = $models.QueueSnapshot.createFrom;
+const $$createType12 = settings$0.Settings.createFrom;
+const $$createType13 = $models.State.createFrom;

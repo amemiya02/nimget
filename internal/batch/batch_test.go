@@ -29,7 +29,4 @@ func TestExpand(t *testing.T) {
 	if _, err := Expand("https://x/[1-200]/[1-200]"); err == nil {
 		t.Error("40000 URLs accepted")
 	}
-	if !Is("https://x/[1-2]") || Is("https://x/plain") || Is("https://x/[bad") {
-		t.Error("Is misclassifies")
-	}
 }

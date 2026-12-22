@@ -43,6 +43,10 @@ func readHandoff(row *sql.Row, expectedDigest *[32]byte) (download.HandoffReceip
 }
 
 func (s *SQLite) CreateHandoff(ctx context.Context, handoff download.Handoff, item download.Item) (download.HandoffReceipt, error) {
+	ctx, err := settled(ctx)
+	if err != nil {
+		return download.HandoffReceipt{}, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return download.HandoffReceipt{}, err
@@ -71,12 +75,11 @@ ON CONFLICT(pairing_id, handoff_id) DO NOTHING`
 	if claimed == 0 {
 		return readHandoff(tx.QueryRowContext(ctx, findHandoff, handoff.ID, handoff.PairingID), &handoff.Digest)
 	}
-	if err := s.create(ctx, tx, item); err != nil {
+	if err := s.create(ctx, tx.StmtContext(ctx, s.stmtCreate), item); err != nil {
 		return download.HandoffReceipt{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return download.HandoffReceipt{}, err
 	}
-	s.noteWrite(true)
 	return download.HandoffReceipt{TaskID: item.ID, WebsiteSessionPersistence: persistence, Created: true}, nil
 }

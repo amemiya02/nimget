@@ -111,7 +111,7 @@ export default function SiteSettings({ sites, onChange, errors, focusInvalid }: 
   }
 
   return (
-    <section ref={section} aria-labelledby="site-settings-title" className="site-settings">
+    <section ref={section} aria-labelledby="site-settings-title">
       <div className="section-head">
         <div>
           <h3 className="set-label" id="site-settings-title">{t("settings.sites")}</h3>
@@ -126,7 +126,7 @@ export default function SiteSettings({ sites, onChange, errors, focusInvalid }: 
           {t("settings.addSite")}
         </button>
       </div>
-      {sites.length === 0 && <p className="muted empty-rules">{t("settings.sitesEmpty")}</p>}
+      {sites.length === 0 && <p className="hint">{t("settings.sitesEmpty")}</p>}
       {sites.map((site) => {
         const id = siteId(site);
         const title = site.host.trim() || t("settings.newSite");
@@ -140,11 +140,11 @@ export default function SiteSettings({ sites, onChange, errors, focusInvalid }: 
           <fieldset className="site-rule" key={site.id}>
             <legend>{title}</legend>
             <InputField {...field("host")} label={t("settings.siteHost")} placeholder="example.com" required spellCheck={false} />
-            <div className="site-field-pair">
+            <div className="field-row">
               <InputField {...field("connections")} label={t("settings.connections")} inputMode="numeric" placeholder={t("add.default")} />
               <InputField {...field("hostConnections")} label={t("settings.hostConnections")} inputMode="numeric" placeholder={t("add.default")} />
             </div>
-            <div className="site-field-pair">
+            <div className="field-row">
               <InputField {...field("username")} label={t("settings.siteUsername")} autoComplete="off" spellCheck={false} />
               <InputField {...field("password")} label={t("settings.sitePassword")} type="password" autoComplete="new-password"
                 hint={site.original.password === maskedPassword ? t("settings.sitePasswordSaved") : undefined} />

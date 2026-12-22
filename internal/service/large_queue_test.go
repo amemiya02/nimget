@@ -141,10 +141,7 @@ func TestLargePersistedQueueTracksProgress(t *testing.T) {
 		}
 	}
 
-	snapshot, sequence, err := svc.Manager().ListSnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	snapshot, sequence := svc.Manager().ListSnapshot()
 	snapshotProgress := make(map[string]int64, activeDownloads)
 	for _, item := range snapshot {
 		if event, ok := observed[item.ID]; ok {

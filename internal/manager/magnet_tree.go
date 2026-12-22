@@ -97,7 +97,7 @@ func confineMagnetEntries(destination string, entries []download.MagnetEntry) er
 }
 
 // magnetTree owns rooted access to a multi-file torrent directory and caches
-// verified subdirectory *os.Root handles (Winner 4A) so repeated opens avoid
+// verified subdirectory *os.Root handles so repeated opens avoid
 // re-opening every ancestor directory from the root.
 type magnetTree struct {
 	root    *os.Root

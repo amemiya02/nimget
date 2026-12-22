@@ -171,7 +171,6 @@ func TestCommandErrorsMapToStatusCodes(t *testing.T) {
 	}{
 		{fmt.Errorf("%w: x", download.ErrNotFound), http.StatusNotFound},
 		{fmt.Errorf("%w: cannot pause", download.ErrInvalidTransition), http.StatusConflict},
-		{download.ErrActive, http.StatusConflict},
 		{fmt.Errorf("disk full"), http.StatusInternalServerError},
 	} {
 		server := newServer(t, &fakeDownloads{failure: tc.err}, nil)

@@ -17,10 +17,11 @@ var (
 	// ErrInvalidTransition reports a command that the item's status forbids,
 	// such as pausing a completed download.
 	ErrInvalidTransition = errors.New("invalid download state transition")
-	// ErrActive reports a command that requires the runner to have stopped.
-	ErrActive = errors.New("download is active")
-	// ErrRestartRequired means the refreshed source cannot safely reuse the saved bytes.
-	ErrRestartRequired = errors.New("cannot verify the refreshed source matches the partial download; restart from the beginning or supply another source")
+	// ErrRestartRequired means the source cannot safely continue the saved bytes.
+	ErrRestartRequired = errors.New("cannot verify that the source still matches the partial download; restart from the beginning or supply another source")
+	// ErrWebPage means that the source answered with a web page instead of the
+	// file that it offered before.
+	ErrWebPage = errors.New("the server sent a web page instead of the file, such as the login page of a network")
 	// ErrInvalidDownload reports a rejected URL or destination.
 	ErrInvalidDownload = errors.New("invalid download")
 	// ErrDestinationBusy reports that another process holds the destination
@@ -65,6 +66,7 @@ const (
 	FailureDiskSpace             Failure = "disk-space"
 	FailureFilesystemPermission  Failure = "filesystem-permission"
 	FailureNetwork               Failure = "network"
+	FailureWebPage               Failure = "web-page"
 	FailureUnsupportedMedia      Failure = "unsupported-media"
 	FailureMagnetMetadataStalled Failure = "magnet-metadata-stalled"
 	FailureMagnetPeersStalled    Failure = "magnet-peers-stalled"
@@ -75,14 +77,17 @@ const (
 )
 
 type Item struct {
-	ID          string     `json:"id"`
-	URL         string     `json:"url"`
-	Destination string     `json:"destination"`
-	Status      Status     `json:"status"`
-	Completed   int64      `json:"completed"`
-	Total       int64      `json:"total"`
-	Error       string     `json:"error,omitempty"`
-	Failure     Failure    `json:"failure,omitempty"`
+	ID          string  `json:"id"`
+	URL         string  `json:"url"`
+	Destination string  `json:"destination"`
+	Status      Status  `json:"status"`
+	Completed   int64   `json:"completed"`
+	Total       int64   `json:"total"`
+	Error       string  `json:"error,omitempty"`
+	Failure     Failure `json:"failure,omitempty"`
+	// RetryAt is when a queued download that lost its connection starts again.
+	// It is not stored; after a restart the download starts at once.
+	RetryAt     time.Time  `json:"retryAt,omitzero"`
 	Recovery    Recovery   `json:"recovery,omitempty"`
 	Priority    int        `json:"priority"`
 	SourceKind  SourceKind `json:"sourceKind,omitempty"`
@@ -160,26 +165,27 @@ type Event struct {
 	TaskCompleted bool `json:"-"`
 }
 
-type DestinationEntry struct {
-	ID          string
-	Destination string
-}
-
+// Repository stores downloads and settings. Updates leave sealed values and
+// magnet metadata as they are, because the manager does not keep them.
 type Repository interface {
-	Create(context.Context, Item) error
-	Get(context.Context, string) (Item, error)
+	// List returns every download without sealed values or magnet metadata.
 	List(context.Context) ([]Item, error)
-	Update(context.Context, Item) error
-	// UpdateProgress stores byte progress only while the item is still running,
-	// so a periodic flush can never overwrite a newer terminal status.
-	UpdateProgress(ctx context.Context, id string, completed, total int64) error
-	Delete(context.Context, string) error
-	// UpdateWithHeaders stores the item and its replacement request headers atomically.
+	// Get returns one download with them.
+	Get(context.Context, string) (Item, error)
+	Create(context.Context, Item) error
+	// Update stores all items or none.
+	Update(context.Context, ...Item) error
+	// UpdateWithHeaders also replaces the sealed request headers.
 	UpdateWithHeaders(context.Context, Item) error
-	// UpdateMagnetOwnership stores verified aliases and their duplicate rows atomically.
-	UpdateMagnetOwnership(ctx context.Context, owner Item, duplicates []Item) error
+	// UpdateMagnetCheckpoint also replaces non-nil magnet metadata, and
+	// returns once the row would survive a power failure.
+	UpdateMagnetCheckpoint(context.Context, Item) error
 	// UpdateMagnetTrackers replaces the sealed discovery hints without changing task state.
 	UpdateMagnetTrackers(context.Context, string, []string) error
+	// UpdateProgress stores the byte counts of a running download.
+	UpdateProgress(ctx context.Context, id string, completed, total int64) error
+	// Delete removes all named downloads or none.
+	Delete(context.Context, ...string) error
 	// LoadSettings returns the stored settings, or ok=false when none are.
 	LoadSettings(context.Context) (s settings.Settings, ok bool, err error)
 	SaveSettings(context.Context, settings.Settings) error
@@ -194,6 +200,10 @@ type Spec struct {
 	ResumeKey        string
 	// ValidateSource requires proof of continuity before saved bytes can be reused.
 	ValidateSource bool
+	// KnownSize is the size of the file as an earlier run saw it, -1 if that
+	// run could not tell, or 0 without one. Another file must not replace the
+	// bytes it saved, nor a login page be taken for the file.
+	KnownSize int64
 	// Limiters cap the body reads; every one of them must admit the bytes.
 	Limiters []*rate.Limiter
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -125,34 +126,37 @@ var helperSuffixes = []string{".part", ".part.meta", ".lock", ".hls"}
 func freeName(dir, name string, taken func(string) bool) (string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	for i := 0; i < 10000; i++ {
-		candidate := name
-		if i > 0 {
-			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+	numbered := func(i int) string {
+		if i == 0 {
+			return filepath.Join(dir, name)
 		}
-		dest := filepath.Join(dir, candidate)
+		return filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+	}
+	var failed error
+	free := func(i int) bool {
+		dest := numbered(i)
 		if taken(dest) {
-			continue
+			return false
 		}
-		free := true
-		if _, err := os.Lstat(dest); err == nil {
-			free = false
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("check destination: %w", err)
-		}
-		if free {
-			for _, suffix := range helperSuffixes {
-				if _, err := os.Lstat(dest + suffix); err == nil {
-					free = false
-					break
-				} else if !errors.Is(err, fs.ErrNotExist) {
-					return "", fmt.Errorf("check destination: %w", err)
-				}
+		for _, suffix := range append([]string{""}, helperSuffixes...) {
+			if _, err := os.Lstat(dest + suffix); err == nil {
+				return false
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				failed = fmt.Errorf("check destination: %w", err)
+				return true // ends the search
 			}
 		}
-		if free {
-			return dest, nil
-		}
+		return true
 	}
-	return "", fmt.Errorf("no free file name for %s in %s", name, dir)
+	// A batch can hold thousands of downloads of one name. Doubling the number
+	// and bisecting finds the end of such a run in a few steps; a gap that a
+	// removed download left in it may stay unused.
+	last := 0
+	for !free(last) {
+		if last > 100_000 {
+			return "", fmt.Errorf("no free file name for %s in %s", name, dir)
+		}
+		last = max(1, 2*last)
+	}
+	return numbered(sort.Search(last, free)), failed
 }

@@ -28,7 +28,7 @@ import (
 const (
 	eventDownload  = "download"  // download.Event
 	eventResync    = "resync"    // events were dropped; reload the list
-	eventClipboard = "clipboard" // a copied URL or curl command
+	eventClipboard = "clipboard" // a copied URL, magnet link, or curl command
 	eventStopped   = "stopped"   // the service stopped; re-read State
 	eventUpdate    = "update"    // update.Release: a newer version exists
 )
@@ -162,10 +162,6 @@ func (d *Desktop) manager() (*manager.Manager, error) {
 	return d.mgr, nil
 }
 
-func (d *Desktop) List() ([]download.Item, error) {
-	return withManager(d, func(m *manager.Manager) ([]download.Item, error) { return m.List(context.Background()) })
-}
-
 // QueueSnapshot pairs a desktop list with the download event sequence.
 type QueueSnapshot struct {
 	Items    []download.Item `json:"items"`
@@ -174,8 +170,8 @@ type QueueSnapshot struct {
 
 func (d *Desktop) QueueSnapshot() (QueueSnapshot, error) {
 	return withManager(d, func(m *manager.Manager) (QueueSnapshot, error) {
-		items, sequence, err := m.ListSnapshot(context.Background())
-		return QueueSnapshot{Items: items, Sequence: sequence}, err
+		items, sequence := m.ListSnapshot()
+		return QueueSnapshot{Items: items, Sequence: sequence}, nil
 	})
 }
 
@@ -243,32 +239,12 @@ func (d *Desktop) do(fn func(*manager.Manager) error) error {
 
 // PauseAll pauses every queued or running download.
 func (d *Desktop) PauseAll() error {
-	// Pause queued items first so stopping a running task cannot immediately
-	// start another queued download before PauseAll reaches it.
-	return d.eachByStatus([]download.Status{download.StatusQueued, download.StatusRunning}, func(m *manager.Manager, item download.Item) error {
-		return m.Pause(context.Background(), item.ID)
-	})
+	return d.do(func(m *manager.Manager) error { return m.PauseAll(context.Background()) })
 }
 
 // ResumeAll requeues every paused download.
 func (d *Desktop) ResumeAll() error {
-	return d.eachByStatus([]download.Status{download.StatusPaused}, func(m *manager.Manager, item download.Item) error {
-		return m.Resume(context.Background(), item.ID)
-	})
-}
-
-func (d *Desktop) eachByStatus(statuses []download.Status, fn func(*manager.Manager, download.Item) error) error {
-	return d.do(func(m *manager.Manager) error {
-		items, err := m.ListByStatus(context.Background(), statuses...)
-		if err != nil {
-			return err
-		}
-		var errs []error
-		for _, item := range items {
-			errs = append(errs, fn(m, item))
-		}
-		return errors.Join(errs...)
-	})
+	return d.do(func(m *manager.Manager) error { return m.ResumeAll(context.Background()) })
 }
 
 func (d *Desktop) Settings() (settings.Settings, error) {
@@ -507,7 +483,8 @@ func (d *Desktop) watchClipboard(ctx context.Context) {
 	}
 }
 
-// offerable reports a single http(s) URL or a curl command.
+// offerable reports a single http(s) URL, a usable magnet link, or a curl
+// command.
 func offerable(text string) bool {
 	text = strings.TrimSpace(text)
 	if len(text) > 64<<10 {
@@ -518,6 +495,10 @@ func offerable(text string) bool {
 	}
 	if strings.ContainsAny(text, " \n\t") {
 		return false
+	}
+	if magnet.IsLink(text) {
+		_, _, _, err := magnet.Parse(text)
+		return err == nil
 	}
 	u, err := url.Parse(text)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""

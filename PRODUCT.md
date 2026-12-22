@@ -35,15 +35,18 @@ returns a durable task receipt. No accounts, no hosted services, no telemetry.
 ## Operating Context
 
 - The window is opened from the tray, by the extension handoff, by drag-and-drop, or
-  by the clipboard monitor offering a copied URL or cURL command.
+  by the clipboard monitor offering a copied URL, magnet link, or cURL command.
 - Task lifecycle: queued, running, paused, completed, failed, plus recovery states
-  that ask the user to re-authenticate by pasting a cURL command again.
+  that ask the user to re-authenticate by pasting a cURL command again. A download
+  that lost its connection waits in the queue and retries by itself.
 - Keyboard-first operation exists: Ctrl/Cmd+N add, Ctrl/Cmd+, settings, Ctrl/Cmd+F
   search, arrows move, Space pauses or resumes, Enter opens, Delete removes.
-- Queues can reach thousands of tasks; the list is paged at 50 rows.
+- Queues can reach thousands of tasks; the list is one scrollable view, grouped by
+  status.
 - Completion actions (open, sleep, shut down) run after a 30-second countdown.
-- The extension popup reports pairing status and capture settings; pairing needs
-  the user to confirm a code shown in the browser on the desktop.
+- The extension popup reports pairing status and capture settings. The extension
+  pairs by itself; with automatic connection off, the user confirms a code shown in
+  the browser on the desktop.
 
 ## Capabilities and Constraints
 

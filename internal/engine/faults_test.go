@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -230,6 +233,140 @@ func TestConnectionCapRetiresExtraConnections(t *testing.T) {
 	server := srv.start(t)
 	dest := filepath.Join(t.TempDir(), "out.bin")
 	if err := run(t, testConfig(), server.URL, dest); err != nil {
+		t.Fatal(err)
+	}
+	requireFile(t, dest, data)
+}
+
+// A connection told to retry much later must not hold back a finished file.
+func TestFinishedDownloadDoesNotWaitForRetryAfter(t *testing.T) {
+	data := randomData(t, 4<<20)
+	srv := &fileServer{data: data, etag: `"v1"`, piece: 64 << 10, pause: time.Millisecond}
+	srv.fault = func(w http.ResponseWriter, r *http.Request, start, end, n int64) bool {
+		if isRange(r) && srv.active.Load() > 2 {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	}
+	server := srv.start(t)
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	began := time.Now()
+	if err := run(t, testConfig(), server.URL, dest); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(began); elapsed > 10*time.Second {
+		t.Fatalf("download took %v; it waited for a connection that had nothing left to do", elapsed)
+	}
+	requireFile(t, dest, data)
+}
+
+// Idle connections take over a failed range at once, but not one after another
+// when the server asked for quiet: that would be a burst of refused requests.
+func TestRetryAfterQuietsIdleConnections(t *testing.T) {
+	data := randomData(t, 8<<20)
+	var refused, early, last atomic.Int64
+	srv := &fileServer{data: data, etag: `"v1"`}
+	srv.fault = func(w http.ResponseWriter, r *http.Request, start, _, _ int64) bool {
+		if start < 7<<20 {
+			return false
+		}
+		refused.Add(1)
+		if now := time.Now().UnixMilli(); now-last.Swap(now) < 900 {
+			early.Add(1)
+		}
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	}
+	cfg := testConfig()
+	cfg.Connections, cfg.MaxAttempts, cfg.MinSplitSize = 8, 3, 1<<20
+	server, began := srv.start(t), time.Now()
+	if err := run(t, cfg, server.URL, filepath.Join(t.TempDir(), "out.bin")); err == nil {
+		t.Fatal("a refused range was reported as downloaded")
+	}
+	// Eight connections with three attempts each could send 24 requests at
+	// once, or one after another for 24 seconds.
+	if early.Load() > 6 {
+		t.Fatalf("%d of %d refused requests ignored Retry-After", early.Load(), refused.Load())
+	}
+	if elapsed := time.Since(began); elapsed < 1800*time.Millisecond || elapsed > 5*time.Second {
+		t.Fatalf("failed after %v; want three attempts a second apart", elapsed)
+	}
+}
+
+// A server that asks for quiet now and then, but goes on sending, must not use
+// up the attempts, and the connection it has just served need not wait.
+func TestRefusalsDoNotStopTheConnectionsBeingServed(t *testing.T) {
+	data := randomData(t, 8<<20)
+	srv := &fileServer{data: data, etag: `"v1"`}
+	var serving atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-0" {
+			defer serving.Add(-1)
+			if serving.Add(1) > 2 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			time.Sleep(100 * time.Millisecond) // a cold origin sends its first byte late
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	cfg := testConfig()
+	cfg.Connections, cfg.MaxAttempts = 8, 1
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	if err := run(t, cfg, server.URL, dest); err != nil {
+		t.Fatal(err)
+	}
+	requireFile(t, dest, data)
+}
+
+func TestQuietRoundsStartAgainWithProgress(t *testing.T) {
+	r := &rangedRun{job: &job{engine: &Engine{cfg: Config{MaxAttempts: 3}}, progress: &progressReporter{}}}
+	for round := range 10 {
+		if r.refused(time.Millisecond) {
+			t.Fatalf("gave up in round %d although every round brought data", round)
+		}
+		time.Sleep(2 * time.Millisecond)
+		r.job.progress.completed.Add(1)
+	}
+	r.refused(time.Hour)
+	if r.refused(time.Hour) || r.refused(time.Hour) {
+		t.Fatal("several refusals in one quiet period counted as several rounds")
+	}
+	if err := r.keepQuiet(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if err := r.keepQuiet(ctx, time.Time{}); err == nil {
+		t.Fatal("a connection that was not served since ignored the quiet period")
+	}
+}
+
+// A connection that runs out of work stays available: it takes over the range
+// of one that exhausts its attempts later.
+func TestIdleConnectionTakesOverFailedRange(t *testing.T) {
+	data := randomData(t, 512<<10) // one minimum split for each of two connections
+	var failed atomic.Bool
+	srv := &fileServer{data: data, etag: `"v1"`}
+	srv.fault = func(w http.ResponseWriter, r *http.Request, start, end, n int64) bool {
+		if start == 0 || failed.Swap(true) {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond) // the other connection finishes first
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	}
+	server := srv.start(t)
+	cfg := testConfig()
+	cfg.Connections = 2
+	cfg.MaxAttempts = 1
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	if err := run(t, cfg, server.URL, dest); err != nil {
 		t.Fatal(err)
 	}
 	requireFile(t, dest, data)

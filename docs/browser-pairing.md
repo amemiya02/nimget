@@ -5,16 +5,16 @@
 3. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge. Turn on **Developer mode**, select **Load unpacked**, and choose the extracted directory containing `manifest.json`.
 4. The extension connects to NimGet by itself when it is installed, when the browser starts, when you open its popup, and on the first download it takes over. Open **NimGet** from the browser's Extensions menu to check that it shows **Connected**.
 
-Repeat the steps for each browser profile you want to connect. Each connection appears in NimGet under **Settings → Browser extensions**.
+Repeat the steps for each browser profile you want to connect. Each connection appears in NimGet under **Settings → Browser**.
 
 ### Automatic connection
 
-**Connect the NimGet extension automatically** in **Settings → Browser extensions** is on by default. NimGet then approves pairing requests from the NimGet extension without an approval code. The loopback API accepts these requests only from the NimGet extension ID, so web pages and other extensions can't pair. The approval code doesn't protect against programs running on your computer, because they can already use NimGet's administrator token.
+**Connect the NimGet extension automatically** in **Settings → Browser** is on by default. NimGet then approves pairing requests from the NimGet extension without an approval code. The loopback API accepts these requests only from the NimGet extension ID, so web pages and other extensions can't pair. The approval code doesn't protect against programs running on your computer, because they can already use NimGet's administrator token.
 
 Turn the setting off and save to approve each browser yourself:
 
 1. Open **NimGet** from the browser's Extensions menu. Select **Request pairing** and keep the request ID and approval code available.
-2. In NimGet, open **Settings → Browser extensions**. Find the matching request ID, enter the code, and select **Approve**. The extension displays **Connected**. Select **Deny** to decline an unfamiliar request.
+2. In NimGet, open **Settings → Browser**. Find the matching request ID, enter the code, and select **Approve**. The extension displays **Connected**. Select **Deny** to decline an unfamiliar request.
 
 A request that is still waiting is approved the next time the extension asks after you turn the setting back on.
 

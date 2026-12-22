@@ -41,6 +41,10 @@ func Output(input string) string {
 // ToMP4 copies the streams of input into a new MP4 without re-encoding. It
 // never overwrites an existing file.
 func ToMP4(ctx context.Context, ffmpeg, input string) (string, error) {
+	source, err := os.Stat(input)
+	if err != nil {
+		return "", err
+	}
 	out := Output(input)
 	if _, err := os.Lstat(out); err == nil {
 		return "", fmt.Errorf("%s already exists", out)
@@ -58,6 +62,11 @@ func ToMP4(ctx context.Context, ffmpeg, input string) (string, error) {
 	if msg, err := cmd.CombinedOutput(); err != nil {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(string(msg)))
+	}
+	// CreateTemp made the file private to this user.
+	if err := os.Chmod(tmp, source.Mode().Perm()); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("set permissions of %s: %w", out, err)
 	}
 	errExists := fmt.Errorf("%s already exists", out)
 	if err := transfer.Place(tmp, out, false, errExists); err != nil {

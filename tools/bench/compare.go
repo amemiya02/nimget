@@ -321,7 +321,7 @@ func runSuite(cfg suiteConfig) {
 		stragglerSrc, clients, cfg.rounds,
 	)
 
-	// 3. High-Throughput Uncapped (M1 CPU + RSS + raw I/O gate).
+	// 3. High-Throughput Uncapped (CPU, RSS and raw I/O gate).
 	uncappedSrc := spawnServer(cfg.uncappedMiB, 0, 0, 0, false)
 	uncappedSums := runScenario(
 		fmt.Sprintf("3. High-Throughput Uncapped (%d MiB, loopback)", cfg.uncappedMiB),

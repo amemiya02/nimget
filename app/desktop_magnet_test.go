@@ -37,7 +37,7 @@ func TestDesktopAddsV2AndHybridMagnets(t *testing.T) {
 	if _, err := d.Add(download.Request{URL: "magnet:?xt=urn:btmh:1220abcd" + tracker}); err == nil {
 		t.Fatal("desktop accepted a truncated BitTorrent v2 hash")
 	}
-	if items, err := d.List(); err != nil || len(items) != 2 {
+	if items, err := d.mgr.List(t.Context()); err != nil || len(items) != 2 {
 		t.Fatalf("desktop queue: %+v, %v", items, err)
 	}
 }

@@ -103,22 +103,15 @@ func BenchmarkManagerAddLargeQueue(b *testing.B) {
 }
 
 func BenchmarkManagerAddNamedCollisionLargeQueue(b *testing.B) {
-	mgr, db, root := openSeededManager(b, 2000, 0)
+	mgr, _, root := openSeededManager(b, 2000, 0)
 	ctx := context.Background()
-	now := time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC)
-	// Pre-populate 10 same-name items directly in DB so setup is fast.
 	for i := range 10 {
 		name := "download.bin"
 		if i > 0 {
 			name = fmt.Sprintf("download (%d).bin", i)
 		}
-		if err := db.Create(ctx, download.Item{
-			ID:          fmt.Sprintf("same-%03d", i),
-			URL:         fmt.Sprintf("https://example.test/same-%d", i),
-			Destination: filepath.Join(root, name),
-			Status:      download.StatusCompleted,
-			CreatedAt:   now,
-			UpdatedAt:   now,
+		if _, err := mgr.Add(ctx, download.Request{
+			URL: fmt.Sprintf("https://example.test/same-%d", i), Destination: filepath.Join(root, name),
 		}); err != nil {
 			b.Fatal(err)
 		}
@@ -244,13 +237,10 @@ func BenchmarkMagnetTreeStageWriteAndCheck(b *testing.B) {
 
 func BenchmarkManagerHasPending2000(b *testing.B) {
 	mgr, _, _ := openSeededManager(b, 2000, 0)
-	ctx := context.Background()
-	_, _ = mgr.HasPending(ctx) // warm cache
 	b.ResetTimer()
 	for range b.N {
-		pending, err := mgr.HasPending(ctx)
-		if err != nil || pending {
-			b.Fatalf("pending=%v err=%v", pending, err)
+		if mgr.HasPending() {
+			b.Fatal("nothing is pending")
 		}
 	}
 }

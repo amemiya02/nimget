@@ -1,15 +1,14 @@
 package hls
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/aes"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 
@@ -19,8 +18,9 @@ import (
 	"github.com/amemiya02/nimget/internal/transfer"
 )
 
-// maxInMemory bounds a playlist or key, the only resources held in memory;
-// segments stream to disk.
+const keyLabel = "HLS key"
+
+// maxInMemory bounds a playlist or key, which are held in memory whole.
 const maxInMemory = 16 << 20
 
 // sink receives one response body; reset rewinds it before a retry.
@@ -32,24 +32,6 @@ type sink interface {
 type memSink struct{ bytes.Buffer }
 
 func (m *memSink) reset() error { m.Buffer.Reset(); return nil }
-
-type bufferedFileSink struct {
-	f  *os.File
-	bw *bufio.Writer
-}
-
-func (s *bufferedFileSink) Write(p []byte) (int, error) { return s.bw.Write(p) }
-
-func (s *bufferedFileSink) reset() error {
-	if err := s.f.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	s.bw.Reset(s.f)
-	return nil
-}
 
 // get fetches a small resource (a playlist or key) into memory. It returns
 // the body and the URL after redirects.
@@ -155,6 +137,10 @@ func (d *downloader) getOnce(ctx context.Context, uri, label string, off, n, lim
 	for want < 0 || written < want {
 		k, readErr := resp.Body.Read(chunk)
 		if k > 0 {
+			key := label == keyLabel && k == aes.BlockSize // it can look like anything
+			if written == 0 && !key && webPage(resp.Header, chunk[:k]) {
+				return nil, 0, transfer.Retryable(fmt.Errorf("GET %s: %w", label, download.ErrWebPage))
+			}
 			stall.Pause() // waiting on a rate limiter is not a stall
 			if hasLimiters {
 				for _, l := range d.opts.Limiters {
@@ -201,6 +187,16 @@ func (d *downloader) getOnce(ctx context.Context, uri, label string, off, n, lim
 	return resp.Request.URL, written, nil
 }
 
+// webPage reports whether a response starts like a web page. Some servers label
+// segments and keys as text/html, so the label counts only for content that
+// starts with a tag.
+func webPage(header http.Header, start []byte) bool {
+	kind := http.DetectContentType(start)
+	tag := bytes.HasPrefix(bytes.TrimSpace(bytes.TrimPrefix(start, []byte("\xef\xbb\xbf"))), []byte("<"))
+	return strings.HasPrefix(kind, "text/html") ||
+		tag && strings.HasPrefix(kind, "text/") && strings.HasPrefix(strings.ToLower(header.Get("Content-Type")), "text/html")
+}
+
 // rangeStart reads the first byte position of "bytes a-b/c" (case-insensitive unit).
 func rangeStart(header string) (int64, bool) {
 	trimmed := strings.TrimSpace(header)
@@ -215,7 +211,7 @@ func rangeStart(header string) (int64, bool) {
 
 // readSize keeps each read within every limiter's burst so WaitN never fails.
 func (d *downloader) readSize() int {
-	size := hlsBufferSize
+	size := transfer.BufferSize
 	for _, l := range d.opts.Limiters {
 		if b := l.Burst(); b > 0 {
 			size = min(size, b)

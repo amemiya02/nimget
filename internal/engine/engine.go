@@ -70,12 +70,16 @@ type Config struct {
 	ResumeKey string
 	// ValidateSource prohibits replacing partial data after the source has changed.
 	ValidateSource bool
-	Overwrite      bool
-	// FileMode is applied after the complete file has been verified.
-	FileMode os.FileMode
+	// KnownSize is the size of the file as an earlier run saw it, or -1 if none
+	// could tell. Set, it keeps a new version of the file from replacing the one
+	// begun, which 0 allows.
+	KnownSize int64
+	Overwrite bool
 	// Limiters cap body reads (DESIGN.md 3.9); every one must admit the bytes.
-	// Time spent waiting on them never counts toward the stall timeout.
+	// Downloads of one Runner may have the first in common. Time spent waiting
+	// on them never counts toward the stall timeout.
 	Limiters []*rate.Limiter
+	share    *share
 	// Proxy selects the proxy for the default clients; nil connects directly.
 	Proxy func(*http.Request) (*url.URL, error)
 
@@ -90,8 +94,9 @@ type Progress = download.Progress
 var engineOwnedHeaders = []string{"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"}
 
 type Engine struct {
-	cfg Config
-	sum *checksum
+	cfg  Config
+	sum  *checksum
+	turn sync.Mutex // held by the connection that takes the next grant
 }
 
 func New(cfg Config) (*Engine, error) {
@@ -138,8 +143,8 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = "nimget/1.0"
 	}
-	if cfg.FileMode == 0 {
-		cfg.FileMode = 0o644
+	if cfg.share == nil {
+		cfg.share = &share{turn: make(chan struct{}, 1)}
 	}
 	cfg.Headers = cfg.Headers.Clone()
 	if cfg.Headers == nil {
@@ -221,7 +226,7 @@ func (e *Engine) downloadFile(ctx context.Context, rawURL, dest string, onProgre
 	job := &job{
 		engine: e, url: rawURL, dest: dest,
 		part: dest + ".part", meta: dest + ".part.meta",
-		identity: e.cfg.ResumeKey,
+		identity: e.cfg.ResumeKey, size: e.cfg.KnownSize,
 		progress: startProgress(onProgress, e.cfg.ProgressInterval),
 		segments: e.cfg.SegmentClient, connections: e.cfg.Connections,
 	}
@@ -244,12 +249,12 @@ func (e *Engine) downloadFile(ctx context.Context, rawURL, dest string, onProgre
 			return job.commit(f, inlineDigest)
 		case errors.Is(err, errNeedsHTTP2) && job.segments != e.cfg.ProbeClient:
 			job.segments, job.connections = e.cfg.ProbeClient, 1
-		case e.cfg.ValidateSource && (errors.Is(err, ErrSourceChanged) || errors.Is(err, ErrRangeUnsupported)):
-			return download.ErrRestartRequired
 		case attempt == 0 && (errors.Is(err, ErrSourceChanged) || errors.Is(err, ErrRangeUnsupported)):
 			// Re-probe. Written bytes came from validated responses, so openPart
-			// keeps them when the validators still match and discards them
-			// otherwise.
+			// keeps them when the validators still match. Otherwise it discards
+			// them, or refuses to if the source must be validated.
+		case (e.cfg.ValidateSource || e.cfg.KnownSize != 0) && (errors.Is(err, ErrSourceChanged) || errors.Is(err, ErrRangeUnsupported)):
+			return download.ErrRestartRequired
 		default:
 			return err
 		}
@@ -263,6 +268,7 @@ type job struct {
 	url, dest   string
 	part, meta  string
 	identity    string
+	size        int64 // of the file as last seen, or less than 1 if unknown
 	progress    *progressReporter
 	segments    *http.Client
 	connections int
@@ -277,20 +283,47 @@ func (j *job) transfer(ctx context.Context, info probeInfo, stream *singleStream
 	if hls.Detect(info.contentType, info.finalURL, nil) {
 		return nil, nil, errPlaylist // handled after the lock is released
 	}
-	if j.engine.cfg.ValidateSource {
-		paths := []string{j.dest + ".hls"}
-		if !info.ranges || info.size <= 0 {
-			paths = append(paths, j.part, j.meta)
-		}
-		if err := partialfile.RequireAbsent(paths...); err != nil {
-			return nil, nil, err
-		}
+	if err := j.sameFile(&info); err != nil {
+		return nil, nil, err
 	}
+	j.size = info.size
 	if info.ranges && info.size > 0 {
 		f, err := j.ranged(ctx, info)
 		return f, nil, err
 	}
 	return j.single(ctx, info, stream)
+}
+
+// sameFile rejects an answer that is not the file which this download began,
+// before anything on disk changes. An answer that does not name its size gets
+// the known one, which its end must confirm.
+func (j *job) sameFile(info *probeInfo) error {
+	known := j.engine.cfg.KnownSize
+	saved, err := readCheckpoint(j.meta)
+	resumable := err == nil && saved.Identity == j.identity && totalSize(saved.Remaining) < saved.Size
+	if resumable {
+		j.size = saved.Size
+	}
+	otherSize := j.size > 0 && info.size != j.size
+	mediaType, _, _ := mime.ParseMediaType(info.contentType)
+	html := mediaType == "text/html"
+	page := html && !strings.HasPrefix(strings.ToLower(filepath.Ext(j.dest)), ".htm")
+	// This download may have saved part of a stream, which this source is not.
+	stream := (known != 0 || page) && hls.Owns(j.dest, j.identity)
+	switch {
+	case page && (otherSize || stream):
+		return download.ErrWebPage
+	case stream:
+		return download.ErrRestartRequired
+	case otherSize && info.size < 0 && !resumable && !html:
+		info.size = j.size
+	case otherSize && (resumable || !html) && (known != 0 || !info.ranges):
+		// Only a source that still offers ranges can be a new version of the
+		// file, and a queued download leaves that decision to the user. A page
+		// that was asked for may vary in size.
+		return download.ErrRestartRequired
+	}
+	return nil
 }
 
 func (j *job) checkFreeSpace(size int64) error {
@@ -303,8 +336,14 @@ func (j *job) checkFreeSpace(size int64) error {
 	return nil
 }
 
+// startOver makes way for a new partial file. Where the source must be
+// validated, only the user may give up saved bytes.
+func (j *job) startOver() error {
+	return removePartial(j.part, j.meta, j.identity, j.engine.cfg.ValidateSource)
+}
+
 func (j *job) discard() error {
-	return removePartial(j.part, j.meta, j.identity)
+	return removePartial(j.part, j.meta, j.identity, false)
 }
 
 // loadPartial validates ownership separately from remote byte continuity.
@@ -330,7 +369,9 @@ func loadPartial(part, meta, identity, legacyURL string) (*os.File, checkpoint, 
 	return nil, checkpoint{}, partialfile.Collision("an existing file has no matching download state")
 }
 
-func removePartial(part, meta, identity string) error {
+// removePartial deletes a partial file that identity owns. keepSaved refuses if
+// the same checkpoint that proves the ownership records any saved bytes.
+func removePartial(part, meta, identity string, keepSaved bool) error {
 	f, cp, err := loadPartial(part, meta, identity, "")
 	if os.IsNotExist(err) {
 		return partialfile.RejectExisting(meta)
@@ -343,6 +384,9 @@ func removePartial(part, meta, identity string) error {
 	}
 	if cp.FileID == "" {
 		return partialfile.Collision("legacy partial ownership could not be verified")
+	}
+	if keepSaved && totalSize(cp.Remaining) < cp.Size {
+		return download.ErrRestartRequired
 	}
 	if err := os.Remove(part); err != nil {
 		return err
@@ -372,13 +416,6 @@ func (j *job) createPartial(state checkpoint) (*os.File, string, error) {
 
 // commit verifies the already-opened, synced .part handle and places it at dest.
 func (j *job) commit(f *os.File, inlineDigest []byte) error {
-	if f == nil {
-		var err error
-		f, _, err = loadPartial(j.part, j.meta, j.identity, j.url)
-		if err != nil {
-			return fmt.Errorf("open completed partial file: %w", err)
-		}
-	}
 	if j.engine.sum != nil {
 		var verifyErr error
 		if inlineDigest != nil {
@@ -398,22 +435,16 @@ func (j *job) commit(f *os.File, inlineDigest []byte) error {
 			return verifyErr
 		}
 	}
-	if err := errors.Join(f.Chmod(j.engine.cfg.FileMode), f.Close()); err != nil {
+	if err := errors.Join(f.Chmod(transfer.FileMode), f.Close()); err != nil {
 		return fmt.Errorf("finalize completed file: %w", err)
 	}
-	if err := j.place(); err != nil {
+	// Without Overwrite this fails if dest appeared meanwhile.
+	if err := transfer.Place(j.part, j.dest, j.engine.cfg.Overwrite, ErrDestinationExists); err != nil {
 		return err
 	}
 	transfer.SyncDir(filepath.Dir(j.dest))
 	_ = os.Remove(j.meta) // the destination is committed; stale metadata is harmless
 	return nil
-}
-
-// place moves the completed file to dest. Without Overwrite it hard-links,
-// which fails atomically if dest appeared meanwhile; file systems without
-// hard links (FAT, exFAT) fall back to check-then-rename.
-func (j *job) place() error {
-	return transfer.Place(j.part, j.dest, j.engine.cfg.Overwrite, ErrDestinationExists)
 }
 
 type probeInfo struct {
@@ -437,31 +468,25 @@ func isDASHManifest(contentType, rawURL string) bool {
 }
 
 func (e *Engine) probe(ctx context.Context, rawURL string, stream *singleStream) (probeInfo, error) {
-	var lastErr error
+	var last *transfer.AttemptError
 	for attempt := 0; attempt < e.cfg.MaxAttempts; attempt++ {
-		if attempt > 0 {
-			var retryAfter string
-			var aerr *transfer.AttemptError
-			if errors.As(lastErr, &aerr) {
-				retryAfter = aerr.RetryAfter
-			}
-			if err := transfer.SleepBeforeRetry(ctx, attempt-1, retryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
+		if last != nil {
+			if err := transfer.SleepBeforeRetry(ctx, attempt-1, last.RetryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
 				return probeInfo{}, err
 			}
 		}
-		info, aerr := e.probeOnce(ctx, rawURL, stream)
-		if aerr == nil {
+		var info probeInfo
+		if info, last = e.probeOnce(ctx, rawURL, stream); last == nil {
 			return info, nil
 		}
 		if ctx.Err() != nil {
 			return probeInfo{}, ctx.Err()
 		}
-		lastErr = aerr
-		if !aerr.Retryable {
+		if !last.Retryable {
 			break
 		}
 	}
-	return probeInfo{}, lastErr
+	return probeInfo{}, last
 }
 
 func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStream) (probeInfo, *transfer.AttemptError) {
@@ -496,7 +521,12 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 	}
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
-		start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		contentRange := resp.Header.Get("Content-Range")
+		if strings.HasSuffix(contentRange, "/*") {
+			info.size = -1 // the server does not know the size either
+			return info, nil
+		}
+		start, end, total, ok := parseContentRange(contentRange)
 		if !ok || start != 0 || end != 0 {
 			return probeInfo{}, transfer.Fatal(errors.New("invalid probe Content-Range"))
 		}
@@ -509,7 +539,15 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 		return info, nil
 	case http.StatusOK:
 		info.size = resp.ContentLength
-		if stream != nil && info.size != 0 && resp.Header.Get("Content-Range") == "" {
+		if contentRange := resp.Header.Get("Content-Range"); contentRange != "" {
+			// The body is only the probed part of the file.
+			info.size = -1
+			if _, _, total, ok := parseContentRange(contentRange); ok {
+				info.size = total
+			}
+			return info, nil
+		}
+		if stream != nil && info.size != 0 {
 			if !timer.Stop() {
 				return probeInfo{}, transfer.Retryable(fmt.Errorf("probe response: %w", context.DeadlineExceeded))
 			}
@@ -517,11 +555,12 @@ func (e *Engine) probeOnce(ctx context.Context, rawURL string, stream *singleStr
 		}
 		return info, nil
 	case http.StatusRequestedRangeNotSatisfiable:
-		if total, ok := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range")); ok && total == 0 {
-			info.size = 0
-			return info, nil
+		// An empty file has no first byte. Content-Range is optional here, so
+		// without it a plain GET tells the size.
+		if total, ok := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range")); !ok || total != 0 {
+			info.size = -1
 		}
-		return probeInfo{}, transfer.Fatal(errors.New("probe returned 416 with invalid Content-Range"))
+		return info, nil
 	default:
 		return probeInfo{}, transfer.StatusError("probe", resp)
 	}
@@ -616,36 +655,6 @@ func dispositionName(header string) string {
 	}
 	rest, _, _ = strings.Cut(rest, ";")
 	return strings.Trim(strings.TrimSpace(rest), `"`)
-}
-
-// limit shrinks a read to what one limiter wait can admit.
-func (e *Engine) limit(n int64) int64 {
-	for _, l := range e.cfg.Limiters {
-		if l.Limit() != rate.Inf {
-			n = min(n, int64(l.Burst()))
-		}
-	}
-	return n
-}
-
-// wait blocks until every limiter admits n bytes.
-func (e *Engine) wait(ctx context.Context, n int) error {
-	for _, l := range e.cfg.Limiters {
-		if err := l.WaitN(ctx, n); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// limited reports whether any limiter currently caps the speed.
-func (e *Engine) limited() bool {
-	for _, l := range e.cfg.Limiters {
-		if l.Limit() != rate.Inf {
-			return true
-		}
-	}
-	return false
 }
 
 // progressReporter publishes byte counts at most once per interval from its

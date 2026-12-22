@@ -26,7 +26,7 @@ function download(type: string, item: ReturnType<typeof task>, sequence = ++even
   return { name: "download", data: { type, item, sequence } };
 }
 
-test("opens later matches with the keyboard and operates checked tasks across queue pages", async ({ page }) => {
+test("opens later matches with the keyboard and operates checked tasks beyond the mounted rows", async ({ page }) => {
   const running = task(1, "running");
   const older = task(51, "paused");
   const items = Array.from({ length: 105 }, (_, i) => i === 0 ? running : i === 50 ? older : task(i + 1));
@@ -42,15 +42,25 @@ test("opens later matches with the keyboard and operates checked tasks across qu
   await page.goto("/");
   const row = (index: number) => page.getByRole("listitem").filter({ has: page.getByRole("checkbox", { name: "Select " + task(index).id + ".zip", exact: true }) });
   const select = (index: number) => page.getByRole("checkbox", { name: "Select " + task(index).id + ".zip", exact: true });
-  const pages = page.getByRole("navigation", { name: "Download pages" });
-  await expect(pages).toContainText("1–50 of 105");
-  await expect(page.getByRole("list", { name: "All downloads" }).getByRole("listitem")).toHaveCount(50);
+  const rows = page.getByRole("list", { name: "All downloads" }).getByRole("listitem");
+  await expect(rows).toHaveCount(100);
+  const selectAll = page.getByRole("checkbox", { name: "Select all matching tasks" });
+  await selectAll.check();
+  await expect(page.getByText("105 selected", { exact: true })).toBeVisible();
+  await expect(row(105)).toHaveCount(0);
+  await selectAll.uncheck();
+
   await select(1).press("Space");
-  await row(50).focus();
+  await row(1).focus();
+  await page.keyboard.press("End");
+  await expect(row(105)).toBeFocused();
+  await expect(rows).toHaveCount(105);
+  await page.keyboard.press("ArrowUp");
+  await expect(row(104)).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(row(1)).toBeFocused();
   await page.keyboard.press("ArrowDown");
-  await expect(pages).toContainText("51–100 of 105");
   await expect(row(51)).toBeFocused();
-  await expect(row(1)).toHaveCount(0);
   await select(51).press("Space");
   await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
 
@@ -62,19 +72,17 @@ test("opens later matches with the keyboard and operates checked tasks across qu
   await page.keyboard.press("Escape");
   await expect(detailsButton).toBeFocused();
 
-  await pages.getByRole("button", { name: "Previous page" }).press("Enter");
-  await expect(pages).toContainText("1–50 of 105");
   await expect(row(1)).toContainText("50%");
   await expect(select(1)).toBeChecked();
-  await page.getByRole("button", { name: "Pause (1 of 2)" }).click();
-  await expect(page.getByRole("region", { name: "Bulk action results" })).toContainText("1 succeeded, 0 failed, 1 skipped");
+  await page.getByRole("button", { name: "Pause (1)" }).click();
+  await expect(page.getByRole("region", { name: "Notifications" })).toContainText("1 paused");
   expect(actions).toEqual([["pause", [running.id]]]);
-  await page.getByRole("checkbox", { name: "Select all matching tasks" }).check();
+  await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
   await expect(page.getByText("105 selected", { exact: true })).toBeVisible();
 
   const search = page.getByRole("textbox", { name: "Search downloads" });
   await search.fill("SOURCE/TASK-0105");
-  await expect(pages).toHaveCount(0);
+  await expect(rows).toHaveCount(1);
   await expect(select(105)).not.toBeChecked();
   await expect(page.getByText("1 item", { exact: true })).toBeVisible();
   await expect(search).toBeFocused();
@@ -127,7 +135,22 @@ test("retains task changes and removals that arrive while the queue resyncs", as
   await expect(getRunning()).toContainText("50%");
 });
 
-test("preserves keyboard focus when a dark Chinese queue loses its last page", async ({ page }) => {
+test("mounts more rows on scrolling and starts again at 100 in a new view", async ({ page }) => {
+  await mockDesktop(page, { List: () => Array.from({ length: 250 }, (_, i) => task(i + 1)) });
+  await page.goto("/");
+  const rows = page.getByRole("main").getByRole("listitem");
+  await expect(rows).toHaveCount(100);
+  const scrollToEnd = () => page.locator(".list").evaluate((list) => { list.scrollTop = list.scrollHeight; });
+  await scrollToEnd();
+  await expect(rows).toHaveCount(200);
+  await scrollToEnd();
+  await expect(rows).toHaveCount(250);
+  await page.getByRole("button", { name: /^Completed/ }).click();
+  await expect(rows).toHaveCount(100);
+  await expect(page.locator(".list")).toHaveJSProperty("scrollTop", 0);
+});
+
+test("preserves keyboard focus when a dark Chinese queue loses its last row", async ({ page }) => {
   const items = Array.from({ length: 51 }, (_, i) => task(i + 1));
   await page.emulateMedia({ colorScheme: "dark" });
   await mockDesktop(page, {
@@ -135,33 +158,38 @@ test("preserves keyboard focus when a dark Chinese queue loses its last page", a
     List: () => items,
   });
   await page.goto("/");
-  const pages = page.getByRole("navigation", { name: "下载列表分页" });
-  await expect(pages).toHaveCSS("color", "rgb(169, 172, 178)");
-  const next = pages.getByRole("button", { name: "下一页" });
-  await next.press("Enter");
-  await expect(pages).toContainText("第 51–51 项，共 51 项");
-  await expect(next).toBeFocused();
+  await expect(page.getByText("51 项", { exact: true })).toHaveCSS("color", "rgb(145, 150, 160)");
+  const last = page.getByRole("listitem").filter({ hasText: "task-0051.zip" });
+  await page.getByRole("listitem").first().focus();
+  await page.keyboard.press("End");
+  await expect(last).toBeFocused();
 
   await emit(page, [download("deleted", items[50])]);
-  await expect(pages).toHaveCount(0);
+  await expect(last).toHaveCount(0);
+  await expect(page.getByRole("listitem").last()).toBeFocused();
+  await emit(page, items.slice(0, 50).map((item) => download("deleted", item)));
+  await expect(page.getByRole("listitem")).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "搜索下载" })).toBeFocused();
 });
 
-test("returns focus to search when an arriving task displaces an open row menu", async ({ page }) => {
-  const items = Array.from({ length: 50 }, (_, i) => task(i + 1));
+test("keeps a row menu open when a task arrives and returns focus to the nearest row when its task goes away", async ({ page }) => {
+  const items = Array.from({ length: 100 }, (_, i) => task(i + 1));
   await mockDesktop(page, { List: () => items });
   await page.goto("/");
-  const button = page.getByRole("button", { name: "More actions for task-0050.zip" });
+  const button = page.getByRole("button", { name: "More actions for task-0100.zip" });
   await button.press("Enter");
-  const menu = page.getByRole("menu", { name: "More actions for task-0050.zip" });
+  const menu = page.getByRole("menu", { name: "More actions for task-0100.zip" });
   await expect(menu.getByRole("menuitem", { name: "Download details" })).toBeFocused();
 
+  // The new row pushes the menu's row past the first 100, where it stays mounted.
   await emit(page, [download("updated", task(0))]);
+  await expect(page.getByText("101 items", { exact: true })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Download details" })).toBeFocused();
 
-  await expect(page.getByRole("navigation", { name: "Download pages" })).toContainText("1–50 of 51");
+  await emit(page, [download("deleted", items[99])]);
   await expect(button).toHaveCount(0);
   await expect(menu).toHaveCount(0);
-  await expect(page.getByRole("textbox", { name: "Search downloads" })).toBeFocused();
+  await expect(page.getByRole("listitem").filter({ hasText: "task-0099.zip" })).toBeFocused();
 });
 
 test("uses snapshot order and skips replay of events already covered by the snapshot", async ({ page }) => {
@@ -229,19 +257,29 @@ test("uses snapshot order and skips replay of events already covered by the snap
   await expect(row(1)).toContainText("87%");
 });
 
-test("returns focus to search when a download dialog's row moves off-page", async ({ page }) => {
-  const items = Array.from({ length: 50 }, (_, i) => task(i + 1));
+test("returns focus to a download dialog's row, or to the nearest one when the row is gone", async ({ page }) => {
+  const items = Array.from({ length: 100 }, (_, i) => task(i + 1));
   await mockDesktop(page, { List: () => items });
   await page.goto("/");
-  const button = page.getByRole("button", { name: "Details for task-0050.zip" });
+  const button = page.getByRole("button", { name: "Details for task-0100.zip" });
   await button.press("Enter");
   const dialog = page.getByRole("dialog", { name: "Download details" });
   await expect(dialog).toBeVisible();
 
   await emit(page, [download("updated", task(0))]);
-  await expect(page.getByRole("checkbox", { name: "Select task-0050.zip", exact: true })).toHaveCount(0);
-  await expect(dialog).toContainText("task-0050.zip");
+  await expect(page.getByText("101 items", { exact: true })).toBeVisible();
+  await expect(dialog).toContainText("task-0100.zip");
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("textbox", { name: "Search downloads" })).toBeFocused();
+  await expect(button).toBeFocused();
+
+  // A row that leaves the view while its dialog is open cannot take the focus back.
+  await page.getByRole("button", { name: /^Completed/ }).click();
+  await page.getByRole("button", { name: "Details for task-0001.zip" }).press("Enter");
+  await emit(page, [download("updated", { ...task(1), status: "queued" })]);
+  await expect(page.getByRole("checkbox", { name: "Select task-0001.zip", exact: true })).toHaveCount(0);
+  await expect(dialog).toContainText("task-0001.zip");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("listitem").filter({ hasText: "task-0002.zip" })).toBeFocused();
 });

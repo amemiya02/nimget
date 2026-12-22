@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,7 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/amemiya02/nimget/internal/batch"
 	"github.com/amemiya02/nimget/internal/client"
@@ -82,9 +85,10 @@ func main() {
 		newServiceCommand(cfg),
 		newAddCommand(cfg),
 		newListCommand(cfg),
-		newIDCommand(cfg, "pause", "Pause a service download", (*client.Client).Pause),
-		newIDCommand(cfg, "resume", "Resume a paused download", (*client.Client).Resume),
-		newIDCommand(cfg, "retry", "Retry a failed download", (*client.Client).Retry),
+		newIDCommand(cfg, "pause", "Pause downloads", (*client.Client).Pause),
+		newIDCommand(cfg, "resume", "Resume paused downloads", (*client.Client).Resume),
+		newIDCommand(cfg, "retry", "Retry failed downloads, or skip the wait before an automatic retry", (*client.Client).Retry),
+		newIDCommand(cfg, "restart", "Start downloads over whose link returns another file or a web page, discarding their partial data", (*client.Client).Restart),
 		newSetCommand(cfg),
 		newDeleteCommand(cfg),
 		newSettingsCommand(cfg),
@@ -488,9 +492,10 @@ func parseSpeed(value string) (int64, error) {
 }
 
 func newListCommand(cfg *cliConfig) *cobra.Command {
-	return &cobra.Command{
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List service downloads",
+		Short: "List service downloads: a table on a terminal, JSON otherwise",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, err := cfg.client()
@@ -501,40 +506,82 @@ func newListCommand(cfg *cliConfig) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeJSON(cmd, items)
+			if asJSON || !isTerminal(cmd.OutOrStdout()) {
+				return writeJSON(cmd, items)
+			}
+			return writeTable(cmd.OutOrStdout(), items)
 		},
 	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON on a terminal too")
+	return cmd
 }
 
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func writeTable(w io.Writer, items []download.Item) error {
+	// Names and errors can hold text from a server, which must not move the
+	// cursor or color the terminal.
+	clean := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return ' '
+			}
+			return r
+		}, s)
+	}
+	table := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(table, "ID\tSTATUS\tDONE\tSIZE\tNAME\tERROR")
+	for _, item := range items {
+		status, done, size := string(item.Status), formatBytes(item.Completed), "?"
+		if item.Phase != "" {
+			status += " (" + string(item.Phase) + ")"
+		}
+		if !item.RetryAt.IsZero() {
+			status += " until " + item.RetryAt.Local().Format(time.TimeOnly)
+		}
+		if item.Total > 0 {
+			done, size = fmt.Sprintf("%d%%", item.Completed*100/item.Total), formatBytes(item.Total)
+		}
+		name := filepath.Base(cmp.Or(item.Destination, item.Name, "?"))
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\n", item.ID, status, done, size, clean(name), clean(item.Error))
+	}
+	return table.Flush()
+}
+
+// newIDCommand runs one command on every given download. A download that
+// rejects it does not hold up the others.
 func newIDCommand(cfg *cliConfig, name, short string, run func(*client.Client, context.Context, string) error) *cobra.Command {
 	return &cobra.Command{
-		Use:   name + " ID",
+		Use:   name + " ID...",
 		Short: short,
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, ids []string) error {
 			c, err := cfg.client()
 			if err != nil {
 				return err
 			}
-			return run(c, cmd.Context(), args[0])
+			var errs []error
+			for _, id := range ids {
+				if err := run(c, cmd.Context(), id); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", id, err))
+				}
+			}
+			return errors.Join(errs...)
 		},
 	}
 }
 
 func newDeleteCommand(cfg *cliConfig) *cobra.Command {
 	var removeFiles bool
-	cmd := &cobra.Command{
-		Use:   "delete ID",
-		Short: "Delete a stopped download from the queue",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			c, err := cfg.client()
-			if err != nil {
-				return err
-			}
-			return c.Delete(cmd.Context(), args[0], removeFiles)
-		},
-	}
+	cmd := newIDCommand(cfg, "delete", "Delete downloads from the queue, stopping them first",
+		func(c *client.Client, ctx context.Context, id string) error { return c.Delete(ctx, id, removeFiles) })
 	cmd.Flags().BoolVar(&removeFiles, "files", false, "also remove partial data and, for completed downloads, the file")
 	return cmd
 }
@@ -597,6 +644,9 @@ func newDownloadCommand() *cobra.Command {
 			})
 			if lastLineLen > 0 {
 				fmt.Fprintln(cmd.ErrOrStderr())
+			}
+			if errors.Is(err, download.ErrRestartRequired) {
+				err = fmt.Errorf("%w (to start over, delete %[2]s.part and %[2]s.part.meta, or %[2]s.hls)", err, args[1])
 			}
 			return err
 		},

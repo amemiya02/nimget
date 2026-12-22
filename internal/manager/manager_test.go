@@ -37,9 +37,12 @@ func newMemoryRepository(items ...download.Item) *memoryRepository {
 	return r
 }
 
-func (r *memoryRepository) Create(_ context.Context, item download.Item) error {
+func (r *memoryRepository) Create(ctx context.Context, item download.Item) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.items[item.ID] = item
 	return nil
 }
@@ -65,25 +68,16 @@ func (r *memoryRepository) List(context.Context) ([]download.Item, error) {
 	return items, nil
 }
 
-func (r *memoryRepository) Update(_ context.Context, item download.Item) error {
-	return r.update(item, false)
+func (r *memoryRepository) Update(ctx context.Context, items ...download.Item) error {
+	return r.update(ctx, false, items...)
 }
 
-func (r *memoryRepository) UpdateWithHeaders(_ context.Context, item download.Item) error {
-	return r.update(item, true)
+func (r *memoryRepository) UpdateWithHeaders(ctx context.Context, item download.Item) error {
+	return r.update(ctx, true, item)
 }
 
-func (r *memoryRepository) UpdateMagnetOwnership(_ context.Context, owner download.Item, duplicates []download.Item) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.failUpdate {
-		return errors.New("disk full")
-	}
-	r.items[owner.ID] = owner
-	for _, item := range duplicates {
-		r.items[item.ID] = item
-	}
-	return nil
+func (r *memoryRepository) UpdateMagnetCheckpoint(ctx context.Context, item download.Item) error {
+	return r.update(ctx, false, item)
 }
 
 func (r *memoryRepository) UpdateMagnetTrackers(_ context.Context, id string, trackers []string) error {
@@ -100,17 +94,28 @@ func (r *memoryRepository) UpdateMagnetTrackers(_ context.Context, id string, tr
 	return nil
 }
 
-func (r *memoryRepository) update(item download.Item, withHeaders bool) error {
+func (r *memoryRepository) setFailUpdate(fail bool) {
+	r.mu.Lock()
+	r.failUpdate = fail
+	r.mu.Unlock()
+}
+
+func (r *memoryRepository) update(ctx context.Context, withHeaders bool, items ...download.Item) error {
 	r.updates.Add(1)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.failUpdate {
 		return errors.New("disk full")
 	}
-	if !withHeaders {
-		item.Headers = r.items[item.ID].Headers
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	r.items[item.ID] = item
+	for _, item := range items {
+		if !withHeaders {
+			item.Headers = r.items[item.ID].Headers
+		}
+		r.items[item.ID] = item
+	}
 	return nil
 }
 
@@ -125,13 +130,20 @@ func (r *memoryRepository) UpdateProgress(_ context.Context, id string, complete
 	return nil
 }
 
-func (r *memoryRepository) Delete(_ context.Context, id string) error {
+func (r *memoryRepository) Delete(ctx context.Context, ids ...string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.items[id]; !ok {
-		return errNotFound
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	delete(r.items, id)
+	for _, id := range ids {
+		if _, ok := r.items[id]; !ok {
+			return errNotFound
+		}
+	}
+	for _, id := range ids {
+		delete(r.items, id)
+	}
 	return nil
 }
 
@@ -295,14 +307,17 @@ func TestManagerRejectsInvalidTransitions(t *testing.T) {
 	runner := &funcRunner{download: func(context.Context, func(download.Progress)) error { return nil }}
 	m, _, _ := newManager(t, repo, runner, root, nil)
 
-	if err := m.Pause(context.Background(), "done"); !errors.Is(err, manager.ErrInvalidTransition) {
+	if err := m.Pause(context.Background(), "done"); !errors.Is(err, download.ErrInvalidTransition) {
 		t.Fatalf("Pause(completed) = %v; want ErrInvalidTransition", err)
 	}
-	if err := m.Resume(context.Background(), "done"); !errors.Is(err, manager.ErrInvalidTransition) {
+	if err := m.Resume(context.Background(), "done"); !errors.Is(err, download.ErrInvalidTransition) {
 		t.Fatalf("Resume(completed) = %v; want ErrInvalidTransition", err)
 	}
-	if err := m.Retry(context.Background(), "done"); !errors.Is(err, manager.ErrInvalidTransition) {
+	if err := m.Retry(context.Background(), "done"); !errors.Is(err, download.ErrInvalidTransition) {
 		t.Fatalf("Retry(completed) = %v; want ErrInvalidTransition", err)
+	}
+	if err := m.Restart(context.Background(), "done"); !errors.Is(err, download.ErrInvalidTransition) || len(runner.discarded) != 0 {
+		t.Fatalf("Restart(completed) = %v, discarded %v; want ErrInvalidTransition", err, runner.discarded)
 	}
 	if got := repo.get(t, "done"); got.Status != download.StatusCompleted {
 		t.Fatalf("completed item changed: %+v", got)
@@ -353,19 +368,28 @@ func TestManagerFailedDownloadCanBeRetried(t *testing.T) {
 		return nil
 	}}
 	repo := newMemoryRepository()
-	m, _, _ := newManager(t, repo, runner, root, nil)
+	ended := make(chan bool, 2) // whether each finished run announced a completion
+	m, _, _ := newManager(t, repo, runner, root, func(event download.Event) {
+		if event.Item.Status == download.StatusFailed || event.Item.Status == download.StatusCompleted {
+			ended <- event.TaskCompleted
+		}
+	})
 	item, err := m.Add(context.Background(), download.Request{URL: "https://example.com/f", Destination: filepath.Join(root, "f")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "failure", func() bool { return repo.get(t, item.ID).Status == download.StatusFailed })
-	if got := repo.get(t, item.ID); got.Error != "HTTP 503" {
+	if <-ended {
+		t.Fatal("a failed run was announced as a completed download")
+	}
+	if got := repo.get(t, item.ID); got.Status != download.StatusFailed || got.Error != "HTTP 503" {
 		t.Fatalf("failed item = %+v", got)
 	}
 	if err := m.Retry(context.Background(), item.ID); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "completion after retry", func() bool { return repo.get(t, item.ID).Status == download.StatusCompleted })
+	if !<-ended || repo.get(t, item.ID).Status != download.StatusCompleted {
+		t.Fatalf("after the retry: %+v, want an announced completion", repo.get(t, item.ID))
+	}
 }
 
 func TestManagerDeleteRemovesOnlyOwnedFiles(t *testing.T) {
@@ -411,26 +435,6 @@ func TestManagerDeleteRemovesOnlyOwnedFiles(t *testing.T) {
 	}
 	if !sawDeleted {
 		t.Fatal("no deleted event published")
-	}
-}
-
-func TestManagerDeleteRejectsActiveDownload(t *testing.T) {
-	root := t.TempDir()
-	started := make(chan struct{})
-	runner := &funcRunner{download: func(ctx context.Context, _ func(download.Progress)) error {
-		close(started)
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	repo := newMemoryRepository()
-	m, _, _ := newManager(t, repo, runner, root, nil)
-	item, err := m.Add(context.Background(), download.Request{URL: "https://example.com/f", Destination: filepath.Join(root, "f")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-started
-	if err := m.Delete(context.Background(), item.ID, false); !errors.Is(err, manager.ErrActive) {
-		t.Fatalf("Delete(running) = %v; want ErrActive", err)
 	}
 }
 
@@ -566,7 +570,7 @@ func TestManagerDeletesAnOrphanedRunningRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// No runner exists for the row, so it must not be stuck behind ErrActive.
+	// No runner exists for the row, so there is nothing to wait for.
 	if err := m.Delete(context.Background(), "orphan", false); err != nil {
 		t.Fatalf("Delete(orphaned running row) = %v", err)
 	}
@@ -587,6 +591,65 @@ func TestManagerRequeuesWhenTheDestinationIsBusy(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := repo.get(t, item.ID); got.Status != download.StatusQueued || got.Error != "" {
 		t.Fatalf("item after a busy destination = %+v; want queued for a later retry", got)
+	}
+}
+
+// Once the disk accepts writes again, a download whose result was lost runs
+// again without waiting for a restart of the service.
+func TestLostResultIsRecovered(t *testing.T) {
+	h := newHarness(t, settings.Default(), nil)
+	h.runner.download = func(context.Context, func(download.Progress)) error {
+		h.repo.setFailUpdate(len(h.runner.started()) == 1)
+		return nil
+	}
+	item, err := h.m.Add(t.Context(), download.Request{URL: "https://a.test/f", Destination: filepath.Join(h.root, "f")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the result to be lost", func() bool { return h.repo.updates.Load() >= 2 })
+	h.repo.setFailUpdate(false)
+	waitFor(t, "a second run to complete", func() bool { return h.repo.get(t, item.ID).Status == download.StatusCompleted })
+}
+
+// A folder may be replaced by a link that leaves the download roots while the
+// download waits in the queue.
+func TestDestinationIsCheckedAgainAtTheStart(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "sub")); err != nil {
+		t.Skip(err)
+	}
+	repo := newMemoryRepository(seeded("a", filepath.Join(root, "sub", "a.bin"), download.StatusQueued))
+	runner := blockingRunner()
+	newManager(t, repo, runner, root, nil)
+	waitFor(t, "the download to be refused", func() bool { return repo.get(t, "a").Status != download.StatusQueued })
+	if got := repo.get(t, "a"); got.Status != download.StatusFailed || len(runner.started()) != 0 {
+		t.Fatalf("a download outside the roots: %+v, %d runs", got, len(runner.started()))
+	}
+}
+
+// The runner needs request headers; the UI, the event stream and the logs
+// must never see them.
+func TestRequestHeadersReachOnlyTheRunner(t *testing.T) {
+	root, runner := t.TempDir(), blockingRunner()
+	var leaked atomic.Bool
+	m, _, _ := newManager(t, newMemoryRepository(), runner, root, func(event download.Event) {
+		if event.Item.Headers != nil {
+			leaked.Store(true)
+		}
+	})
+	item, err := m.Add(t.Context(), download.Request{
+		URL: "https://a.test/f", Destination: filepath.Join(root, "f"), Headers: map[string]string{"Cookie": "secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the download to start", func() bool { return len(runner.started()) == 1 })
+	if got := runner.started()[0].Headers.Get("Cookie"); got != "secret" {
+		t.Fatalf("the runner got Cookie %q", got)
+	}
+	got, err := m.Get(t.Context(), item.ID)
+	if err != nil || got.Headers != nil || item.Headers != nil || leaked.Load() {
+		t.Fatalf("headers left the store: Get %v, Add %v, event %v, err %v", got.Headers, item.Headers, leaked.Load(), err)
 	}
 }
 

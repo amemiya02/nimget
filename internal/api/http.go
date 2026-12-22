@@ -65,10 +65,25 @@ func (b *Broker) Publish(event download.Event) {
 	}
 }
 
+// Close ends every event stream, now and later. A stream would otherwise hold up
+// a shutdown until its client leaves.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for subscriber := range b.subscribers {
+		close(subscriber)
+	}
+	b.subscribers = nil
+}
+
 func (b *Broker) subscribe() (<-chan download.Event, func()) {
 	ch := make(chan download.Event, b.bufferSize)
 	b.mu.Lock()
-	b.subscribers[ch] = struct{}{}
+	if b.subscribers == nil {
+		close(ch)
+	} else {
+		b.subscribers[ch] = struct{}{}
+	}
 	b.mu.Unlock()
 	return ch, func() {
 		b.mu.Lock()
@@ -350,9 +365,7 @@ func (h *Handler) writeCommandError(w http.ResponseWriter, action string, err er
 	switch {
 	case errors.Is(err, download.ErrNotFound):
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "Download not found")
-	case errors.Is(err, download.ErrRestartRequired):
-		writeError(w, http.StatusConflict, "RESTART_REQUIRED", err.Error())
-	case errors.Is(err, download.ErrInvalidTransition), errors.Is(err, download.ErrActive):
+	case errors.Is(err, download.ErrInvalidTransition):
 		writeError(w, http.StatusConflict, "CONFLICT", err.Error())
 	case errors.Is(err, download.ErrInvalidDownload):
 		writeError(w, http.StatusUnprocessableEntity, "INVALID_DOWNLOAD", err.Error())

@@ -29,7 +29,8 @@ test("inspects a running download, validates edits, and saves task settings", as
   await details.focus();
   await details.press("Enter");
   const dialog = page.getByRole("dialog", { name: "Download details" });
-  await expect(dialog.getByRole("combobox", { name: "Priority" })).toBeFocused();
+  // The dialog opens at its top, with the file name, also when it has to scroll.
+  await expect(dialog.getByText("report.zip", { exact: true })).toBeFocused();
   await expect(dialog.getByText(task.destination, { exact: true })).toBeVisible();
   await expect(dialog.getByText("Downloading", { exact: true })).toBeVisible();
   await expect(dialog.getByText("512 B of 1.00 KiB")).toBeVisible();
@@ -93,8 +94,8 @@ test("opens explicit link recovery when the existing bytes need a restart decisi
   await page.getByText("report.zip", { exact: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "Download details" }).click();
   const details = page.getByRole("dialog", { name: "Download details" });
-  await expect(details.getByText(/fresh link could not be matched/)).toBeVisible();
-  await expect(details.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
+  await expect(details.getByText(/file at this link does not match/)).toBeVisible();
+  await expect(details.getByRole("button", { name: "Retry", exact: true })).toBeVisible(); // it keeps the saved data
   await details.getByRole("button", { name: "Recover download" }).click();
   const recovery = page.getByRole("dialog", { name: "Recover download" });
   await expect(recovery.getByText(/discards the partial download/)).toBeVisible();

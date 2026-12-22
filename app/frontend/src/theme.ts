@@ -1,13 +1,14 @@
 // The appearance is a per-machine preference, so it lives in localStorage
 // rather than in the service settings.
 export type Theme = "system" | "light" | "dark";
-export type Density = "comfortable" | "compact";
 
-export function readStorage(key: string, fallback = ""): string {
+export const isMac = navigator.userAgent.includes("Mac");
+
+export function readStorage(key: string): string {
   try {
-    return localStorage.getItem(key) ?? fallback;
+    return localStorage.getItem(key) ?? "";
   } catch {
-    return fallback;
+    return "";
   }
 }
 
@@ -24,38 +25,19 @@ export function loadTheme(): Theme {
   return v === "light" || v === "dark" ? v : "system";
 }
 
-export function saveTheme(theme: Theme) {
-  writeStorage("theme", theme);
-}
-
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 let currentTheme: Theme = "system";
-let darkQuery: MediaQueryList | null = null;
 
 function syncResolvedTheme() {
-  const dark = currentTheme === "dark" || (currentTheme === "system" && !!darkQuery?.matches);
+  const dark = currentTheme === "dark" || (currentTheme === "system" && darkQuery.matches);
   document.documentElement.dataset.resolvedTheme = dark ? "dark" : "light";
 }
+darkQuery.addEventListener("change", syncResolvedTheme);
 
+/** applyTheme shows a theme without storing it. */
 export function applyTheme(theme: Theme) {
   currentTheme = theme;
   if (theme === "system") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = theme;
-  if (!darkQuery && typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    darkQuery.addEventListener("change", syncResolvedTheme);
-  }
   syncResolvedTheme();
-}
-
-export function loadDensity(): Density {
-  return readStorage("density") === "compact" ? "compact" : "comfortable";
-}
-
-export function saveDensity(density: Density) {
-  writeStorage("density", density);
-}
-
-export function applyDensity(density: Density) {
-  if (density === "compact") document.documentElement.dataset.density = "compact";
-  else delete document.documentElement.dataset.density;
 }

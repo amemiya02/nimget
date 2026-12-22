@@ -34,7 +34,7 @@ The `download` command runs the engine without the service:
 
 Completed files are marked as downloaded from the internet (the `com.apple.quarantine` attribute on macOS, a `Zone.Identifier` stream on Windows), so Gatekeeper and SmartScreen check downloaded programs as they would a browser download.
 
-While a transfer is active the engine keeps `OUTPUT.part`, `OUTPUT.part.meta`, and `OUTPUT.lock` (for HLS, finished segments in `OUTPUT.hls/`). The lock is an OS advisory lock, so a crashed or killed process never leaves a lock that blocks the next run. The engine checks free space and preallocates the file before downloading. If a partial path belongs to a different task or its ownership cannot be verified, NimGet leaves it in place and asks you to move or rename it before retrying.
+While a transfer is active the engine keeps `OUTPUT.part`, `OUTPUT.part.meta`, and `OUTPUT.lock` (for HLS, the stream assembled so far in `OUTPUT.hls/`). The lock is an OS advisory lock, so a crashed or killed process never leaves a lock that blocks the next run. The engine checks free space and preallocates the file before downloading. If a partial path belongs to a different task or its ownership cannot be verified, NimGet leaves it in place and asks you to move or rename it before retrying.
 
 When parallel download and resume apply:
 
@@ -77,11 +77,12 @@ Client commands read the same token file and talk to `http://127.0.0.1:51000` un
 ./nimget add 'https://example.com/file.bin'                 # named by the server
 ./nimget add 'https://example.com/file.bin' ~/Downloads/f.bin --priority high --speed-limit 2M
 ./nimget add URL --dir ~/Downloads/isos --connections 16 --header 'Cookie: session=...'
-./nimget list
+./nimget list                                                 # a table; JSON through a pipe or with --json
 ./nimget set <id> --priority low --speed-limit 0
-./nimget pause <id>
+./nimget pause <id> <id>                                      # these five take one or more IDs
 ./nimget resume <id>
-./nimget retry <id>
+./nimget retry <id>                                           # also skips the wait before an automatic retry
+./nimget restart <id>                                         # starts over when the link returns another file or a web page
 ./nimget delete <id> --files
 ./nimget settings get > settings.json
 ./nimget settings set settings.json
@@ -158,7 +159,9 @@ Use **Pause** and **Resume** to continue the same task. If peers stop making pro
 
 On the desktop, open **Settings → Downloads** to set the total download limit and BitTorrent upload limit. Magnet downloads can upload verified pieces while downloading. They disconnect when paused, completed, or stopped by service shutdown.
 
-Set per-download priority, connections, and speed limit with `add` or `set`, or open **Download details** from the task's info button or menu in the desktop app. Priority affects which queued task starts next. Connection changes apply on the next attempt and still respect the server's support and the site's connection cap. A new speed limit applies to subsequent reads on a running download. An existing limiter wait may finish at the previous rate, and the total speed limit still applies. In the desktop app, leave connections blank to use the site or app default and speed limit blank to clear the task limit.
+Set per-download priority, connections, and speed limit with `add` or `set`, or open **Download details** from the task's info button or menu in the desktop app. Priority affects which queued task starts next. Connection changes apply on the next attempt and still respect the server's support and the site's connection cap. A new speed limit applies to a running download at once, and the total speed limit still applies. In the desktop app, leave connections blank to use the site or app default and speed limit blank to clear the task limit.
+
+When a web download loses its connection, the server answers 408, 429, 502, 503 or 504, or a web page such as the login page of a Wi-Fi network comes instead of the file, NimGet keeps the partial data and tries again by itself: after 10 seconds, then 20, 40 and so on, at most 10 minutes apart. Getting further than before resets the wait. After a little over an hour without that, the download fails. While it waits it is `queued`, with the cause in `error` and the next attempt in `retryAt`. Retrying it starts it at once.
 
 **Download details** shows the destination, progress, current status, and recovery guidance for failed tasks. Retry after fixing disk-space, folder permission, or network problems. If the website requires a fresh link or session, use **Refresh download link** on the same task.
 
@@ -177,21 +180,21 @@ Every endpoint except `/v1/ping` requires `Authorization: Bearer <token>`. Comma
 | `POST` | `/v1/downloads` | Body `{"url":"...","destination":"/absolute/path"}`, or `"directory"` or neither for a server-named file; optional `priority` (`-1`, `0`, `1`), `connections`, `speedLimit`, `checksum`, `headers`. For a magnet URL, send only `url` and optionally `directory` and `priority`. Returns `202` with the queued item. |
 | `POST` | `/v1/downloads/{id}:pause` | Pauses a queued or running download. `204` |
 | `POST` | `/v1/downloads/{id}:resume` | Requeues a paused download. `204` |
-| `POST` | `/v1/downloads/{id}:retry` | Requeues a failed download. `204` |
-| `POST` | `/v1/downloads/{id}:restart` | Discards partial data and requeues a failed download with `recovery: "restart-required"`. `204` |
-| `PATCH` | `/v1/downloads/{id}` | Updates `priority`, `connections`, `speedLimit`, `headers`, or the magnet task's `directConnectionAllowed`. Supplying `url` refreshes the source and requeues a stopped failed or paused download. `204` |
-| `DELETE` | `/v1/downloads/{id}` | Deletes a stopped download; `?files=true` also removes partial data and the verified output of completed downloads. Magnet cleanup preserves files that were added, replaced or edited. `204` |
+| `POST` | `/v1/downloads/{id}:retry` | Requeues a failed download, or starts one that waits for an automatic retry. `204` |
+| `POST` | `/v1/downloads/{id}:restart` | Discards partial data and requeues a download with `recovery: "restart-required"` or `failure: "web-page"`. `204` |
+| `PATCH` | `/v1/downloads/{id}` | Updates `priority`, `connections`, `speedLimit`, `headers`, or the magnet task's `directConnectionAllowed`. Supplying `url` refreshes the source and requeues a download that is paused, failed or waiting for an automatic retry. `204` |
+| `DELETE` | `/v1/downloads/{id}` | Deletes a download, stopping its transfer first; `?files=true` also removes partial data and the verified output of completed downloads. Magnet cleanup preserves files that were added, replaced or edited. `204` |
 | `GET` | `/v1/settings` | The settings document. |
 | `PUT` | `/v1/settings` | Replaces the settings; returns them, or `422` with every validation error. |
 | `GET` | `/v1/events` | `text/event-stream`; also accepts `?token=` because `EventSource` cannot send headers. |
 
-Errors use `{"error":{"code":"...","message":"..."}}`: `404` for an unknown ID, `409` for a command the current status forbids (for example pausing a completed download, or deleting one that is still stopping), and `422` for an invalid URL, a destination outside the download roots, or a destination another download already uses.
+Errors use `{"error":{"code":"...","message":"..."}}`: `404` for an unknown ID, `409` for a command the current status forbids (for example pausing a completed download), and `422` for an invalid URL, a destination outside the download roots, or a destination another download already uses.
 
 Download recovery keeps the task ID and destination. Include fresh `headers` alongside the new `url` if the source requires them. A URL replacement clears the previous request headers. The desktop **Refresh download link** action accepts either a pasted URL or the browser's **Copy as cURL** command.
 
-For HTTP partial data, NimGet checks byte-range support, size, and a matching strong ETag. If the final resource URL changes, including its query string, NimGet downloads the saved ranges again to compare the bytes before resuming. This adds verification traffic. Links that resolve to the same final resource URL can resume without that extra transfer.
+For HTTP partial data, NimGet checks byte-range support, size, and that the ETag or the modification date is unchanged. If the final resource URL changes, including its query string, NimGet needs a matching strong ETag and downloads the saved ranges again to compare the bytes before resuming. This adds verification traffic. Links that resolve to the same final resource URL can resume without that extra transfer.
 
-An incompatible checkpoint, mismatched saved bytes, or partial HLS data whose segment contents cannot be validated sets `recovery: "restart-required"`. The saved data stays available while you try another link. Choose **Restart from beginning** to discard it and download from the current source. Ordinary API retry returns `409 RESTART_REQUIRED` in this state.
+An incompatible checkpoint, mismatched saved bytes, partial HLS data from another playlist, or a link that now returns a file of another size, sets `recovery: "restart-required"`. The saved data stays available while you retry or try another link; neither discards it. Choose **Restart from beginning** to discard it and download from the current source. The same choice is there when the link returns a web page and that page is what you want.
 
 The event stream starts with one `snapshot` event holding every download, followed by `updated`, `progress`, and `deleted` deltas:
 

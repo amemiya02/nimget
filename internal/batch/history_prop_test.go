@@ -17,9 +17,6 @@ func TestPropBatch_IPv6AndBraceUUIDPreservedAndRangesBounded(t *testing.T) {
 		// 1. Single-token {uuid} without comma is never expanded or errored.
 		uuid := g.AlphaNum(8, 12) + "-" + g.AlphaNum(4, 8)
 		u := fmt.Sprintf("https://%s/files/{%s}/download.bin", g.Host(), uuid)
-		if Is(u) {
-			return fmt.Errorf("single-token brace %q wrongly reported as batch pattern", u)
-		}
 		got, err := Expand(u)
 		if err != nil || len(got) != 1 || got[0] != u {
 			return fmt.Errorf("Expand(%q) = %v, %v; want literal", u, got, err)
@@ -31,9 +28,6 @@ func TestPropBatch_IPv6AndBraceUUIDPreservedAndRangesBounded(t *testing.T) {
 		start := g.IntRange(1, 5)
 		end := start + g.IntRange(1, 5)
 		pat := fmt.Sprintf("http://%s%s/part-[%02d-%02d].bin", ipv6, port, start, end)
-		if !Is(pat) {
-			return fmt.Errorf("expected Is(%q) == true", pat)
-		}
 		expanded, err := Expand(pat)
 		if err != nil {
 			return fmt.Errorf("Expand(%q) failed: %w", pat, err)
@@ -52,9 +46,6 @@ func TestPropBatch_IPv6AndBraceUUIDPreservedAndRangesBounded(t *testing.T) {
 
 		// 3. Pure IPv6 URL without batch groups is not a batch pattern and expands to itself.
 		plainV6 := fmt.Sprintf("http://%s%s/%s.zip", ipv6, port, g.AlphaNum(3, 8))
-		if Is(plainV6) {
-			return fmt.Errorf("plain IPv6 URL %q wrongly reported as batch", plainV6)
-		}
 		if res, err := Expand(plainV6); err != nil || len(res) != 1 || res[0] != plainV6 {
 			return fmt.Errorf("Expand(%q) = %v, %v", plainV6, res, err)
 		}

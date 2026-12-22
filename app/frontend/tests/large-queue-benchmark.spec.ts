@@ -28,7 +28,7 @@ test("measures search and status filters under a persisted queue's progress work
   await expect(page.getByText("2000 items", { exact: true })).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "Select task-0001.zip" })).toBeVisible();
   const startup = await page.evaluate(() => ({
-    renderedRows: document.querySelectorAll(".task-rows > li").length,
+    renderedRows: document.querySelectorAll(".task-rows > .row").length,
     elements: document.getElementsByTagName("*").length,
     readyMs: Math.round(performance.now()),
   }));

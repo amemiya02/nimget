@@ -1,7 +1,9 @@
 package service_test
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -103,8 +105,31 @@ func TestServiceRequiresItsTokenAndStopsOnCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Wait after cancel = %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second): // Close alone may give clients 2 s
 		t.Fatal("service did not stop after its context was canceled")
+	}
+}
+
+func TestStoppingEndsEventStreams(t *testing.T) {
+	svc, tokenPath, cancel := startService(t)
+	token, err := service.ReadToken(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+svc.Address()+"/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	cancel()
+	// A stream cut off by the 2 s limit ends in an error instead.
+	if body, err := io.ReadAll(resp.Body); err != nil || !bytes.Contains(body, []byte("event: snapshot")) {
+		t.Fatalf("event stream ended with %q, %v; want a clean end", body, err)
 	}
 }
 

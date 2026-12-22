@@ -27,6 +27,9 @@ type fileServer struct {
 	pause time.Duration
 	// fault may take over a range request; it returns true when it handled it.
 	fault func(w http.ResponseWriter, r *http.Request, start, end int64, n int64) bool
+	// Once cutAt bytes were sent in all, every body breaks off and cut stays set.
+	cutAt atomic.Int64
+	cut   atomic.Bool
 
 	requests  atomic.Int64
 	sent      atomic.Int64
@@ -108,6 +111,12 @@ func (s *fileServer) write(w http.ResponseWriter, body []byte) {
 		piece = len(body)
 	}
 	for len(body) > 0 {
+		if at := s.cutAt.Load(); at > 0 && s.sent.Load() >= at && s.cutAt.CompareAndSwap(at, 0) {
+			s.cut.Store(true)
+		}
+		if s.cut.Load() {
+			panic(http.ErrAbortHandler)
+		}
 		chunk := body[:min(piece, len(body))]
 		n, err := w.Write(chunk)
 		s.sent.Add(int64(n))

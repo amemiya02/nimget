@@ -4,7 +4,7 @@ import { mockDesktop } from "./desktop";
 async function openBrowserSettings(page: Page) {
   await page.getByRole("button", { name: "Settings" }).press("Enter");
   const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("button", { name: "Browser extensions" }).press("Enter");
+  await dialog.getByRole("button", { name: "Browser", exact: true }).press("Enter");
   return dialog;
 }
 

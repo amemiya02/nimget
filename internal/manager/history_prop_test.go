@@ -1,7 +1,9 @@
 package manager
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -9,7 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -28,9 +29,9 @@ import (
 // into permanent randomized invariants:
 //   - Assumption 2.3: sanitizeFilename never returns Windows reserved device names (even after truncation)
 //   - Assumption 2.1: confine rejects dangling symlinks escaping DownloadRoots
-//   - Assumption 2.2: reservationView & freeName cover .hls and match brute-force oracle + lowest-free-slot
+//   - Assumption 2.2: reservations and freeName cover .hls and match a brute-force oracle
 //   - 1d26b46 / 6732d38 / e5b9f3d / Assumption 2.8: magnetDirectoryEntries post-order & foldUnicodePath equivalence
-//   - 7dc5314: monotonic snapshot/event sequencing & cache-SQLite coherence
+//   - 7dc5314: monotonic snapshot/event sequencing; memory always equals SQLite
 //   - ab71b86 / 1de34ad / 2cce672: ApplyTaskAction deduplication, order, & isolation
 //   - bb19a93 / 3ebfc88 / 2cce672: TorrentIdentity.Contains & matchesMagnetClaim invariants
 
@@ -82,16 +83,15 @@ func TestPropManager_SanitizeFilenameNeverReservedOrUnsafe(t *testing.T) {
 	})
 }
 
-func TestPropManager_ReservationViewAndFreeNameMatchOracle(t *testing.T) {
-	// Guards Assumption 2.2 (.hls) and Variant 2B lowest-free-slot equivalence against brute-force oracle.
+func TestPropManager_ReservationsAndFreeNameMatchOracle(t *testing.T) {
 	root := t.TempDir()
 	proptest.Check(t, "manager.reservation_oracle_and_freename", 150, func(g *proptest.Gen) error {
 		sub := filepath.Join(root, fmt.Sprintf("t%d", g.IntRange(0, 1000000)))
 		if err := os.MkdirAll(sub, 0o755); err != nil {
 			return err
 		}
-		idx := newReservationIndex()
-		var entries []download.DestinationEntry
+		reserved := newReservations()
+		var entries []reservation
 		n := g.IntRange(1, 35)
 		for i := range n {
 			id := fmt.Sprintf("id-%d", i)
@@ -112,18 +112,17 @@ func TestPropManager_ReservationViewAndFreeNameMatchOracle(t *testing.T) {
 			default:
 				dest = filepath.Join(sub, fmt.Sprintf("other-%d.bin", g.IntRange(0, 8)))
 			}
-			idx.set(id, dest)
-			entries = append(entries, download.DestinationEntry{ID: id, Destination: dest})
+			reserved.set(id, dest, resolveDir)
+			entries = append(entries, reservation{ID: id, Destination: dest})
 		}
 		// Randomly delete some items to create holes and verify slot reclamation!
 		if len(entries) > 3 {
 			delIdx := g.IntN(len(entries))
 			delID := entries[delIdx].ID
-			idx.remove(delID)
+			reserved.remove(delID)
 			entries = append(entries[:delIdx], entries[delIdx+1:]...)
 		}
 
-		view := newReservationView(idx)
 		// Test owner() agreement with brute-force reservationsClash oracle across probes.
 		probes := []string{
 			filepath.Join(sub, "archive.zip"),
@@ -134,7 +133,7 @@ func TestPropManager_ReservationViewAndFreeNameMatchOracle(t *testing.T) {
 			filepath.Join(sub, "nested", "child.bin"),
 		}
 		for _, cand := range probes {
-			gotOwner := view.owner(cand, "")
+			gotOwner := reserved.owner(cand, resolveDir(filepath.Dir(cand)), "")
 			wantClash := false
 			for _, e := range entries {
 				if reservationsClash(e.Destination, cand) {
@@ -147,8 +146,8 @@ func TestPropManager_ReservationViewAndFreeNameMatchOracle(t *testing.T) {
 			}
 		}
 
-		// Test view.freeName returns the EXACT same lowest free name as brute-force freeName!
-		gotDest, err := view.freeName(sub, "archive.zip", "")
+		// freeName must return the same lowest free name as the oracle.
+		gotDest, err := reserved.freeName(sub, "archive.zip", "")
 		if err != nil {
 			return err
 		}
@@ -164,7 +163,7 @@ func TestPropManager_ReservationViewAndFreeNameMatchOracle(t *testing.T) {
 			return err
 		}
 		if gotDest != wantDest {
-			return fmt.Errorf("view.freeName = %q, oracle freeName = %q", gotDest, wantDest)
+			return fmt.Errorf("reservations.freeName = %q, oracle = %q", gotDest, wantDest)
 		}
 		return nil
 	})
@@ -266,10 +265,10 @@ func (propRunner) Download(ctx context.Context, _ download.Spec, _ func(download
 }
 func (propRunner) Discard(download.Spec) error { return nil }
 
-func TestPropManager_SnapshotSequenceQueueCacheAndBulkCoherence(t *testing.T) {
-	// Guards commits 7dc5314, ab71b86, 1de34ad, 2cce672 and queueCache coherency.
+func TestPropManager_MemoryMatchesStoreAndSequence(t *testing.T) {
+	// Guards commits 7dc5314, ab71b86, 1de34ad, 2cce672.
 	ctx := context.Background()
-	proptest.Check(t, "manager.queue_cache_and_bulk_coherence", 25, func(g *proptest.Gen) error {
+	proptest.Check(t, "manager.memory_matches_store", 25, func(g *proptest.Gen) error {
 		dir := t.TempDir()
 		root := filepath.Join(dir, "dl")
 		if err := os.MkdirAll(root, 0o755); err != nil {
@@ -325,27 +324,24 @@ func TestPropManager_SnapshotSequenceQueueCacheAndBulkCoherence(t *testing.T) {
 				if len(ids) > 0 {
 					_, _ = mgr.ApplyTaskAction(ctx, download.TaskActionResume, ids)
 				}
-			case 4: // Direct external DB create (verifies QueueVersion coherence!)
-				extID := fmt.Sprintf("ext-%d", step)
-				now := time.Now().UTC()
-				if err := db.Create(ctx, download.Item{
-					ID:          extID,
-					URL:         fmt.Sprintf("https://example.test/ext-%d.bin", step),
-					Destination: filepath.Join(root, fmt.Sprintf("ext-%d.bin", step)),
-					Status:      download.StatusPaused,
-					CreatedAt:   now,
-					UpdatedAt:   now,
-				}); err != nil {
-					return err
+			case 4: // Remove a few, with a missing ID
+				if len(ids) > 0 {
+					n := g.IntRange(1, len(ids))
+					res, err := mgr.ApplyTaskAction(ctx, download.TaskActionRemoveRecords, append([]string{"missing-id"}, ids[:n]...))
+					if err != nil {
+						return err
+					}
+					for i, r := range res {
+						if (r.Error == "") != (i > 0) {
+							return fmt.Errorf("remove result %d = %+v", i, r)
+						}
+					}
+					ids = ids[n:]
 				}
-				ids = append(ids, extID)
 			}
 			// Snapshot sequence must strictly exceed previous event/snapshot sequence,
-			// and cached List must match SQLite ListPublic item-for-item!
-			gotItems, snapSeq, err := mgr.ListSnapshot(ctx)
-			if err != nil {
-				return err
-			}
+			// and the list in memory must equal the stored rows.
+			gotItems, snapSeq := mgr.ListSnapshot()
 			if seqErr != nil {
 				return seqErr
 			}
@@ -354,25 +350,22 @@ func TestPropManager_SnapshotSequenceQueueCacheAndBulkCoherence(t *testing.T) {
 			}
 			lastSeq = snapSeq
 
-			wantItems, err := db.ListPublic(ctx)
+			wantItems, err := db.List(ctx)
 			if err != nil {
 				return err
 			}
 			if len(gotItems) != len(wantItems) {
-				return fmt.Errorf("cache len %d != SQLite len %d", len(gotItems), len(wantItems))
+				return fmt.Errorf("%d items in memory, %d stored", len(gotItems), len(wantItems))
 			}
 			for i := range gotItems {
-				if gotItems[i].ID != wantItems[i].ID || gotItems[i].Status != wantItems[i].Status || gotItems[i].Destination != wantItems[i].Destination {
-					return fmt.Errorf("cache item[%d] = (%s,%s,%s) != SQLite (%s,%s,%s)",
-						i, gotItems[i].ID, gotItems[i].Status, gotItems[i].Destination,
-						wantItems[i].ID, wantItems[i].Status, wantItems[i].Destination)
+				got, _ := json.Marshal(gotItems[i])
+				want, _ := json.Marshal(wantItems[i])
+				if !bytes.Equal(got, want) {
+					return fmt.Errorf("item[%d] = %s in memory, %s stored", i, got, want)
 				}
 			}
 			// HasPending must agree with presence of Queued/Running items.
-			hasPend, err := mgr.HasPending(ctx)
-			if err != nil {
-				return err
-			}
+			hasPend := mgr.HasPending()
 			wantPend := false
 			for _, w := range wantItems {
 				if w.Status == download.StatusQueued || w.Status == download.StatusRunning {

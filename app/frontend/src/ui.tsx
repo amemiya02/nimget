@@ -1,26 +1,56 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
+import { Clipboard } from "@wailsio/runtime";
 import { X, type LucideIcon } from "lucide-react";
+import { eta } from "./format";
 import { useI18n } from "./i18n";
 
-/** Modal is a dialog that closes on Escape and on a backdrop click. */
-export function Modal({
-  icon: Icon,
-  tone = "accent",
-  title,
-  description,
-  size = "",
-  onClose,
-  focusFallback,
-  children,
-  footer,
-}: {
-  icon?: LucideIcon;
-  tone?: "accent" | "danger" | "warn" | "success";
+/** focusSearch focuses the search field, which is always there. */
+export function focusSearch() {
+  document.querySelector<HTMLInputElement>(".search input")?.focus({ preventScroll: true });
+}
+
+/** refocus gives the focus of an element that went away to the current row, or else to the search. It
+ * waits for the end of the render, which can choose another current row or focus something itself. */
+function refocus() {
+  queueMicrotask(() => {
+    if (document.activeElement !== document.body) return;
+    const row = document.querySelector<HTMLElement>(".row[aria-current]");
+    if (row) row.focus();
+    else focusSearch();
+  });
+}
+
+/** useFocusFallback calls refocus when the element it is attached to goes away with the focus. */
+export function useFocusFallback<T extends HTMLElement>() {
+  const element = useRef<T | null>(null);
+  const ref = useCallback((node: T | null) => {
+    if (!node && element.current?.contains(document.activeElement)) refocus();
+    element.current = node;
+  }, []);
+  return { element, ref };
+}
+
+/** useWindowKeys handles keys pressed outside text fields, menus and dialogs. */
+export function useWindowKeys(handler: (event: KeyboardEvent, target: HTMLElement | null) => void) {
+  const latest = useRef(handler);
+  latest.current = handler;
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open], [role=menu]")) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target?.matches("textarea, select, input:not([type=checkbox], [type=radio])")) return;
+      latest.current(event, target);
+    };
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+}
+
+/** Modal is a native dialog that closes on Escape and on a backdrop click. */
+export function Modal({ title, size = "", onClose, children, footer }: {
   title: ReactNode;
-  description?: string;
   size?: "" | "small" | "wide";
   onClose: () => void;
-  focusFallback?: () => void;
   children: ReactNode;
   footer?: ReactNode;
 }) {
@@ -30,25 +60,21 @@ export function Modal({
   useLayoutEffect(() => {
     const dialog = ref.current!;
     const trigger = document.activeElement;
-    const initial = dialog.querySelector("[data-initial-focus]");
     // React's autoFocus prop focuses on mount, before a native dialog is open.
-    initial?.setAttribute("autofocus", "");
+    dialog.querySelector("[data-initial-focus]")?.setAttribute("autofocus", "");
     dialog.setAttribute("closedby", "any");
     dialog.showModal();
     return () => {
       dialog.close();
       const active = document.activeElement;
-      if (trigger && !trigger.isConnected && (active === document.body || dialog.contains(active))) {
-        focusFallback?.();
-      }
+      if (trigger && !trigger.isConnected && (active === document.body || dialog.contains(active))) refocus();
     };
-  }, [focusFallback]);
+  }, []);
   return (
     <dialog
       ref={ref}
       className={`modal ${size}`}
       aria-labelledby={titleId}
-      aria-describedby={description ? `${titleId}-description` : undefined}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -63,17 +89,7 @@ export function Modal({
       }}
     >
       <header className="modal-head">
-        {Icon && (
-          <span className={`modal-icon ${tone}`}>
-            <Icon size={18} strokeWidth={2} />
-          </span>
-        )}
-        {description ? (
-          <div className="modal-title">
-            <h2 id={titleId}>{title}</h2>
-            <p id={`${titleId}-description`}>{description}</p>
-          </div>
-        ) : <h2 id={titleId}>{title}</h2>}
+        <h2 id={titleId}>{title}</h2>
         <button type="button" className="icon ghost" onClick={onClose} aria-label={t("common.close")} title={t("common.close")}>
           <X size={16} />
         </button>
@@ -84,76 +100,19 @@ export function Modal({
   );
 }
 
-export type MenuEntry = { icon?: LucideIcon; label: string; onSelect: () => void; danger?: boolean };
-
-/** Menu is a button that opens a list of actions below it. */
-export function Menu({ trigger, entries }: { trigger: (open: boolean) => ReactNode; entries: MenuEntry[] }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-  return (
-    <div className="menu-anchor" ref={ref} onClick={() => setOpen(!open)}>
-      {trigger(open)}
-      {open && (
-        <div className="menu right" role="menu" onClick={(e) => e.stopPropagation()}>
-          {entries.map((e, i) => (
-            <button
-              key={i}
-              role="menuitem"
-              className={`menu-item ${e.danger ? "destructive" : ""}`}
-              onClick={() => {
-                setOpen(false);
-                e.onSelect();
-              }}
-            >
-              {e.icon && <e.icon size={15} />}
-              <span className="grow">{e.label}</span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-export function ConfirmModal({
-  icon,
-  tone = "warn",
-  title,
-  body,
-  confirmLabel,
-  onCancel,
-  onConfirm,
-  focusFallback,
-}: {
-  icon: LucideIcon;
-  tone?: "accent" | "danger" | "warn" | "success";
+export function ConfirmModal({ title, body, confirmLabel, onCancel, onConfirm }: {
   title: string;
   body: string;
   confirmLabel: string;
   onCancel: () => void;
   onConfirm: () => void;
-  focusFallback?: () => void;
 }) {
   const { t } = useI18n();
   return (
     <Modal
-      icon={icon}
-      tone={tone}
       size="small"
       title={title}
       onClose={onCancel}
-      focusFallback={focusFallback}
       footer={
         <>
           <button type="button" data-initial-focus onClick={onCancel}>{t("common.cancel")}</button>
@@ -164,6 +123,158 @@ export function ConfirmModal({
       <p>{body}</p>
     </Modal>
   );
+}
+
+export type MenuEntry = { icon: LucideIcon; label: string; onSelect: () => void; danger?: boolean };
+/** MenuAnchor is the control that opened a menu, and the pointer position for a context menu. */
+export type MenuAnchor = { trigger: HTMLElement; x?: number; y?: number };
+
+/** Menu lists actions below its trigger, or at the pointer. */
+export function Menu({ id, label, anchor, entries, onClose }: {
+  id?: string;
+  label: string;
+  anchor: MenuAnchor;
+  entries: MenuEntry[];
+  onClose: () => void;
+}) {
+  const { trigger } = anchor;
+  const { element: menu, ref } = useFocusFallback<HTMLDivElement>();
+  const [position, setPosition] = useState({ left: 0, top: 0 });
+  useLayoutEffect(() => {
+    const { offsetWidth: width, offsetHeight: height } = menu.current!;
+    const box = trigger.getBoundingClientRect();
+    const below = box.bottom + 4;
+    const top = anchor.y ?? (below + height + 8 > window.innerHeight ? box.top - height - 4 : below);
+    const left = anchor.x ?? box.right - width;
+    setPosition({
+      left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
+      top: Math.max(8, Math.min(top, window.innerHeight - height - 8)),
+    });
+    menu.current!.querySelector("button")?.focus({ preventScroll: true });
+  }, [anchor, menu, trigger]);
+  useLayoutEffect(() => {
+    // A download update can remove the focused action without moving focus.
+    if (document.activeElement === document.body) menu.current?.querySelector("button")?.focus({ preventScroll: true });
+  });
+  useEffect(() => {
+    const close = (event: MouseEvent) => {
+      const target = event.target as Node;
+      // The trigger button closes its own menu when it is clicked again.
+      if (menu.current?.contains(target) || (trigger instanceof HTMLButtonElement && trigger.contains(target))) return;
+      onClose();
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("blur", onClose);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("blur", onClose);
+    };
+  }, [menu, onClose, trigger]);
+  const dismiss = () => {
+    trigger.focus({ preventScroll: true });
+    onClose();
+  };
+  return (
+    <div
+      id={id}
+      ref={ref}
+      className="menu"
+      style={position}
+      role="menu"
+      aria-label={label}
+      onBlur={(event) => {
+        if (event.relatedTarget && event.relatedTarget !== trigger && !event.currentTarget.contains(event.relatedTarget)) onClose();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" || event.key === "Tab") {
+          if (event.key === "Escape") event.preventDefault();
+          dismiss(); // Tab then moves on from the trigger
+          return;
+        }
+        const buttons = [...event.currentTarget.querySelectorAll("button")];
+        const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const last = buttons.length - 1;
+        let next: number | undefined = {
+          Home: 0,
+          End: last,
+          ArrowUp: index <= 0 ? last : index - 1,
+          ArrowDown: index === last ? 0 : index + 1,
+        }[event.key];
+        if (next === undefined && event.key.length === 1 && event.key !== " " && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          // Type-ahead: the next entry that starts with the typed character.
+          const typed = event.key.toLowerCase();
+          const order = buttons.map((_, i) => (index + 1 + i) % buttons.length);
+          next = order.find((i) => buttons[i].textContent?.trim().toLowerCase().startsWith(typed));
+        }
+        if (next === undefined) return;
+        event.preventDefault();
+        buttons[next]?.focus();
+      }}
+    >
+      {entries.map((entry, i) => (
+        <div key={entry.label} role="presentation">
+          {entry.danger && i > 0 && <div className="menu-sep" role="separator" />}
+          <button
+            role="menuitem"
+            tabIndex={-1}
+            className={entry.danger ? "destructive" : ""}
+            onClick={() => {
+              dismiss();
+              entry.onSelect();
+            }}
+          >
+            <entry.icon size={16} aria-hidden="true" />
+            {entry.label}
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+let ownCopy = "";
+/** takeOwnCopy reports, once, text that a CopyButton put on the clipboard. NimGet must not offer to download it. */
+export function takeOwnCopy(text: string): boolean {
+  const own = text === ownCopy;
+  if (own) ownCopy = "";
+  return own;
+}
+
+export function CopyButton({ text, label }: { text: string; label: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return (
+    <button
+      type="button"
+      className="small copy"
+      aria-label={copied ? t("common.copied") : label}
+      onClick={() => {
+        ownCopy = text;
+        // The Wails clipboard also works in WKWebView, where the page is not a secure context.
+        Clipboard.SetText(text).then(() => setCopied(true)).catch(() => {});
+      }}
+    >
+      {t(copied ? "common.copied" : "common.copy")}
+    </button>
+  );
+}
+
+/** RetryCountdown says when a download that lost its connection starts again. After that time it can
+ * still wait for a free slot or for the queue window; then it shows children. */
+export function RetryCountdown({ at, children }: { at: string; children?: ReactNode }) {
+  const { t } = useI18n();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const left = Math.ceil((Date.parse(at) - now) / 1000);
+  return left > 0 ? <span>{t("row.retryIn", { t: eta(left, 1, t) })}</span> : <>{children}</>;
 }
 
 export function InputField({ id, label, hint, error, describedBy, ...input }: InputHTMLAttributes<HTMLInputElement> & {
@@ -186,9 +297,9 @@ export function InputField({ id, label, hint, error, describedBy, ...input }: In
 
 export function Switch({ checked, onChange, label, hint }: { checked: boolean; onChange: (v: boolean) => void; label: ReactNode; hint?: ReactNode }) {
   return (
-    <label className="switch-row">
-      <span className="grow">
-        <span className="switch-label">{label}</span>
+    <label className="set-row">
+      <span className="set-text">
+        <span className="set-label">{label}</span>
         {hint && <span className="hint">{hint}</span>}
       </span>
       <input type="checkbox" className="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
@@ -196,14 +307,16 @@ export function Switch({ checked, onChange, label, hint }: { checked: boolean; o
   );
 }
 
-export function Segmented<V extends string | number>({ value, options, onChange }: { value: V; options: { value: V; label: string; icon?: LucideIcon }[]; onChange: (v: V) => void }) {
+/** Segmented is a row of native radio buttons, so arrow keys work. */
+export function Segmented<V extends string | number>({ label, value, options, onChange }: { label: string; value: V; options: { value: V; label: string }[]; onChange: (v: V) => void }) {
+  const name = useId();
   return (
-    <div className="segmented" role="radiogroup">
+    <div className="segmented" role="radiogroup" aria-label={label}>
       {options.map((o) => (
-        <button key={String(o.value)} role="radio" aria-checked={o.value === value} className={o.value === value ? "on" : ""} onClick={() => onChange(o.value)}>
-          {o.icon && <o.icon size={14} />}
+        <label key={o.value}>
+          <input type="radio" name={name} checked={o.value === value} onChange={() => onChange(o.value)} />
           {o.label}
-        </button>
+        </label>
       ))}
     </div>
   );

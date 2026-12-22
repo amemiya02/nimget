@@ -54,9 +54,9 @@ func TestDesktopReauthenticateUsesTheNewURLAndHeaders(t *testing.T) {
 		tick := time.NewTicker(10 * time.Millisecond)
 		defer tick.Stop()
 		for {
-			items, err := d.List()
-			if err != nil || len(items) != 1 {
-				t.Fatalf("listed tasks = %+v, %v", items, err)
+			items, _ := d.mgr.ListSnapshot()
+			if len(items) != 1 {
+				t.Fatalf("listed tasks = %+v", items)
 			}
 			if items[0].Status == status {
 				return items[0]

@@ -25,50 +25,50 @@ func (e *magnetOutputError) Error() string {
 func (e *magnetOutputError) Unwrap() error { return e.cause }
 
 func publicationError(err error) error {
+	if err == nil {
+		return nil
+	}
 	return &magnetOutputError{"Could not publish the verified magnet output.", err}
 }
 
-// publishMagnet seals the staged bytes before taking the manager lock. After
-// writing intent, only reconciliation may choose a final path or complete it.
-func (m *Manager) publishMagnet(ctx context.Context, j *job, root *os.Root, stage download.MagnetObject, name string, manifest magnet.Manifest, sourceURL string) error {
-	var err error
+// publishMagnet seals the staged bytes and records the intent to move them.
+// From then on only reconciliation may choose a final path or complete it.
+func (m *Manager) publishMagnet(ctx context.Context, t *task, root *os.Root, stage download.MagnetObject, name string, manifest magnet.Manifest, sourceURL string) error {
+	seal := sealMagnetFile
 	if stage.Directory {
-		err = sealMagnetDirectory(ctx, root, &stage, manifest, sourceURL)
-	} else {
-		err = sealMagnetFile(ctx, root, &stage, manifest, sourceURL)
+		seal = sealMagnetDirectory
 	}
+	if err := seal(ctx, root, &stage, manifest, sourceURL); err != nil {
+		return publicationError(err)
+	}
+	item, err := m.recordPublication(ctx, t, root, stage, name)
 	if err != nil {
 		return publicationError(err)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	item := j.item
-	source := *item.Magnet
-	source.Stage = &stage
-	source.Publication = &download.MagnetPublication{BaseName: name}
-	item.Magnet = &source
-	item.Completed, item.Total = j.progress()
-	item.UpdatedAt = m.opts.Now().UTC()
-	if err := m.checkMagnetRoot(item, root, stage.RootID); err != nil {
-		return publicationError(err)
-	}
-	if err := m.saveMagnetCheckpoint(ctx, item); err != nil {
-		return publicationError(err)
-	}
-	m.noteItemLocked(item)
-	j.item = item
 	m.publicationCheckpoint(download.MagnetPublicationRecorded, item)
-
 	// Once the intent exists, finish the local move independently of a
 	// shutdown or network-policy cancellation.
-	if err := m.reconcileMagnetPublication(context.WithoutCancel(ctx), &item, root, true); err != nil {
-		return publicationError(err)
+	return publicationError(m.reconcilePublication(context.WithoutCancel(ctx), t, root, true))
+}
+
+func (m *Manager) recordPublication(ctx context.Context, t *task, root *os.Root, stage download.MagnetObject, name string) (download.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item := t.view()
+	if err := ctx.Err(); err != nil {
+		return item, err
 	}
-	j.item = item
-	return nil
+	if err := m.checkMagnetRoot(item, root, stage.RootID); err != nil {
+		return item, err
+	}
+	source := *item.Magnet
+	source.Stage, source.Publication = &stage, &download.MagnetPublication{BaseName: name}
+	item.Magnet, item.UpdatedAt = &source, m.opts.Now().UTC()
+	if err := m.repo.UpdateMagnetCheckpoint(ctx, item); err != nil {
+		return item, err
+	}
+	m.commit(item, false)
+	return item, nil
 }
 
 func sealMagnetFile(ctx context.Context, root *os.Root, stage *download.MagnetObject, manifest magnet.Manifest, source string) error {
@@ -133,33 +133,55 @@ func (m *Manager) openMagnetRoot(dir string) (*os.Root, error) {
 	return os.OpenRoot(confined)
 }
 
-// recoverMagnetPublication is called under the manager lock before a task
-// with a pending move can start network activity or be removed.
-func (m *Manager) recoverMagnetPublication(ctx context.Context, item *download.Item) error {
-	root, err := m.openMagnetRoot(item.Directory)
+// startPublication finishes a move that an earlier run recorded, ahead of any
+// network work. The caller holds m.mu.
+func (m *Manager) startPublication(ctx context.Context, t *task) error {
+	item := t.item
+	item.Status, item.Phase, item.UpdatedAt = download.StatusRunning, "", m.opts.Now().UTC()
+	clearFailure(&item)
+	if err := m.update(ctx, item); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	m.claim(t, &job{cancel: cancel, local: true})
+	m.wg.Go(func() {
+		err := m.recoverPublication(ctx, t)
+		m.finish(t, err, ctx.Err() != nil)
+	})
+	return nil
+}
+
+// recoverPublication runs as the task's job.
+func (m *Manager) recoverPublication(ctx context.Context, t *task) error {
+	root, err := m.openMagnetRoot(m.itemOf(t).Directory)
 	if err != nil {
 		return publicationError(err)
 	}
 	defer root.Close()
-	if err := m.reconcileMagnetPublication(ctx, item, root, false); err != nil {
-		return publicationError(err)
-	}
-	return nil
+	return publicationError(m.reconcilePublication(ctx, t, root, false))
+}
+
+func (m *Manager) itemOf(t *task) download.Item {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return t.view()
 }
 
 func hasMagnetPublication(item download.Item) bool {
 	return item.Magnet != nil && item.Magnet.Publication != nil
 }
 
-// reconcileMagnetPublication handles both sides of the move. A recorded
-// identity can match exactly one location and the saved bytes must agree.
-func (m *Manager) reconcileMagnetPublication(ctx context.Context, item *download.Item, root *os.Root, sealed bool) error {
+// reconcilePublication handles both sides of the move. A recorded identity
+// can match exactly one location and the saved bytes must agree; sealed means
+// this run has just verified them. It runs as the task's job.
+func (m *Manager) reconcilePublication(ctx context.Context, t *task, root *os.Root, sealed bool) error {
+	item := m.itemOf(t)
 	stage := item.Magnet.Stage
 	if stage == nil || stage.ID == "" || stage.Digest == "" ||
 		!samePath(filepath.Dir(item.Destination), root.Name()) || samePath(stage.Name, filepath.Base(item.Destination)) {
 		return errors.New("the saved publication record is inconsistent")
 	}
-	if err := m.checkMagnetRoot(*item, root, stage.RootID); err != nil {
+	if err := m.checkMagnetRoot(item, root, stage.RootID); err != nil {
 		return err
 	}
 	conflict := errors.New("the staged and final paths do not establish ownership of the verified output")
@@ -179,8 +201,7 @@ func (m *Manager) reconcileMagnetPublication(ctx context.Context, item *download
 			if err := verifyMagnetObject(ctx, root, destName, stage); err != nil {
 				return err
 			}
-			return m.completeMagnetPublication(ctx, item, root, destName)
-
+			return m.completePublication(ctx, t, root, destName)
 		case staged != expected || dest == expected:
 			return conflict
 		}
@@ -192,7 +213,7 @@ func (m *Manager) reconcileMagnetPublication(ctx context.Context, item *download
 			sealed = true
 		}
 		if !destMissing {
-			if err := m.changePublicationReservation(ctx, item, root.Name()); err != nil {
+			if item, err = m.changePublicationName(ctx, t, root.Name()); err != nil {
 				return err
 			}
 			continue
@@ -202,7 +223,7 @@ func (m *Manager) reconcileMagnetPublication(ctx context.Context, item *download
 		} else if err != nil {
 			return fmt.Errorf("move verified output: %w", err)
 		}
-		m.publicationCheckpoint(download.MagnetPublicationMoved, *item)
+		m.publicationCheckpoint(download.MagnetPublicationMoved, item)
 		dest, err = partialfile.InspectRooted(root, destName)
 		if err != nil {
 			return err
@@ -211,11 +232,15 @@ func (m *Manager) reconcileMagnetPublication(ctx context.Context, item *download
 			return conflict
 		}
 		if stage.Directory {
-			if err := verifyMagnetDirectory(ctx, root, destName, stage); err != nil {
+			// The contents were verified before the move; check only that no
+			// file joined or left the folder since.
+			tree, err := openVerifiedTree(root, destName, stage)
+			if err != nil {
 				return err
 			}
+			_ = tree.Close()
 		}
-		return m.completeMagnetPublication(ctx, item, root, destName)
+		return m.completePublication(ctx, t, root, destName)
 	}
 	return errors.New("no free destination for the magnet")
 }
@@ -254,80 +279,54 @@ func verifyMagnetObject(ctx context.Context, root *os.Root, name string, expecte
 	return verifyFileDigest(ctx, f, expected.Size, expected.Digest)
 }
 
-func (m *Manager) changePublicationReservation(ctx context.Context, item *download.Item, dir string) error {
-	dest, err := m.reserveMagnetDestination(ctx, item.ID, dir, item.Magnet.Publication.BaseName)
+// changePublicationName records the next free name after the current one was
+// taken on disk.
+func (m *Manager) changePublicationName(ctx context.Context, t *task, dir string) (download.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item := t.view()
+	dest, err := m.magnetDestination(item.ID, dir, item.Magnet.Publication.BaseName)
 	if err != nil {
-		return err
+		return item, err
 	}
-	reserved := *item
-	reserved.Destination, reserved.Name = dest, filepath.Base(dest)
-	reserved.UpdatedAt = m.opts.Now().UTC()
-	if err := m.saveMagnetCheckpoint(ctx, reserved); err != nil {
-		return err
+	item.Destination, item.Name, item.UpdatedAt = dest, filepath.Base(dest), m.opts.Now().UTC()
+	if err := m.repo.UpdateMagnetCheckpoint(ctx, item); err != nil {
+		return item, err
 	}
-	m.noteItemLocked(reserved)
-	*item = reserved
-	return nil
+	m.commit(item, false)
+	return item, nil
 }
 
-func (m *Manager) completeMagnetPublication(ctx context.Context, item *download.Item, root *os.Root, name string) error {
-	if err := m.checkMagnetRoot(*item, root, item.Magnet.Stage.RootID); err != nil {
-		return err
-	}
+func (m *Manager) completePublication(ctx context.Context, t *task, root *os.Root, name string) error {
 	if err := partialfile.SyncRoot(root); err != nil {
 		return err
 	}
-	completed := *item
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	item := t.view()
+	if err := m.checkMagnetRoot(item, root, item.Magnet.Stage.RootID); err != nil {
+		return err
+	}
 	source := *item.Magnet
 	output := *source.Stage
 	output.Name = name
 	source.Output, source.Stage, source.Publication = &output, nil, nil
 	source.Metadata = []byte{}
-	completed.Magnet = &source
-	completed.Status, completed.Phase = download.StatusCompleted, ""
-	completed.Error, completed.Failure = "", ""
-	completed.Completed = completed.Total
-	completed.UpdatedAt = m.opts.Now().UTC()
-	if err := m.recordRunResult(ctx, completed); err != nil {
+	item.Magnet = &source
+	item.Status, item.Phase = download.StatusCompleted, ""
+	item.Completed, item.UpdatedAt = item.Total, m.opts.Now().UTC()
+	clearFailure(&item)
+	if err := m.repo.UpdateMagnetCheckpoint(ctx, item); err != nil {
 		return err
 	}
-	*item = completed
+	m.commit(item, true)
 	return nil
-}
-
-func (m *Manager) recordPublicationFailure(ctx context.Context, item download.Item, err error) error {
-	item.Status, item.Phase = download.StatusFailed, ""
-	item.Error = err.Error()
-	item.Failure = classifyFailure(err)
-	item.UpdatedAt = m.opts.Now().UTC()
-	return m.saveAndPublishLocked(ctx, item)
 }
 
 func (m *Manager) publicationCheckpoint(step download.MagnetPublicationStep, item download.Item) {
 	if checkpoint := m.opts.MagnetPublicationCheckpoint; checkpoint != nil {
 		checkpoint(step, item)
 	}
-}
-
-func (m *Manager) recoverQueuedMagnetPublication(ctx context.Context, id string) error {
-	item, err := m.repo.Get(ctx, id)
-	if errors.Is(err, download.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if item.Status != download.StatusQueued || !hasMagnetPublication(item) {
-		return nil
-	}
-	return m.retryMagnetPublication(ctx, item)
-}
-
-func (m *Manager) retryMagnetPublication(ctx context.Context, item download.Item) error {
-	if err := m.recoverMagnetPublication(ctx, &item); err != nil {
-		return m.recordPublicationFailure(ctx, item, err)
-	}
-	return nil
 }
 
 func (m *Manager) removeMagnetFiles(ctx context.Context, item download.Item) error {

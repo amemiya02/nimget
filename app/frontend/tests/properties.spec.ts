@@ -126,7 +126,7 @@ test("property: Queued -> Completed transition mid-confirm excludes task from bu
     await page.goto("/");
     await page.getByRole("checkbox", { name: `Select ${idA}.zip`, exact: true }).click();
     await page.getByRole("checkbox", { name: `Select ${idB}.zip`, exact: true }).click();
-    await page.getByRole("button", { name: "Remove (2 of 2)" }).click();
+    await page.getByRole("button", { name: "Remove", exact: true }).click();
     const confirm = page.getByRole("dialog", { name: "Remove selected downloads?" });
     await expect(confirm).toBeVisible();
 
@@ -185,32 +185,4 @@ test("property: AddDialog rejects unsafe connections and huge speed limits (Assu
   await dialog.getByRole("button", { name: "Download", exact: true }).click();
   await expect(dialog).toBeVisible();
   await expect(dialog.locator(".form-error")).toBeVisible();
-});
-
-test("property: queue density toggle switches cleanly between comfortable and compact rows", async ({ page }) => {
-  await mockDesktop(page, {
-    List: () => [makeTask("dense-1", "running", { completed: 512 }), makeTask("dense-2", "completed")],
-    Settings: () => ({
-      maxConcurrent: 4, connections: 8, hostConnections: 8, speedLimit: 0, torrentUploadLimit: 512 * 1024,
-      schedule: { speedRules: [] }, proxy: { mode: "system" }, sites: [], extensions: { autoConnect: true },
-      desktop: { language: "en", notifications: true, clipboardMonitor: false, checkUpdates: true, askDirectory: false, openWhenDone: false },
-    }),
-    WhenDone: () => "",
-    SaveSettings: (s) => s,
-  });
-  await page.goto("/");
-  const row = page.locator(".row").first();
-  const comfortableHeight = (await row.boundingBox())!.height;
-  expect(comfortableHeight).toBeGreaterThanOrEqual(52);
-
-  await page.getByRole("button", { name: /Settings/i }).click();
-  const dialog = page.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("radio", { name: "Compact" }).click();
-  await dialog.getByRole("button", { name: "Save" }).click();
-  await expect(dialog).toBeHidden();
-  await expect(page.locator("html")).toHaveAttribute("data-density", "compact");
-
-  const compactHeight = (await row.boundingBox())!.height;
-  expect(compactHeight).toBeLessThan(comfortableHeight);
-  expect(compactHeight).toBeLessThanOrEqual(46);
 });

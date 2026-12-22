@@ -56,6 +56,9 @@ func IdentityEncoding(resp *http.Response) error {
 	return nil
 }
 
+// FileMode is the mode of a finished download. Partial data stays private.
+const FileMode = 0o644
+
 // Place moves src to dest. When overwrite is false it hard-links first so an
 // existing destination fails atomically; file systems without hard links fall
 // back to check-then-rename.

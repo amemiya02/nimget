@@ -1,35 +1,31 @@
 import { useId, useState, type FormEvent } from "react";
-import { KeyRound, Moon, Power, RotateCw, Trash2 } from "lucide-react";
+import type { AddPrefill } from "./AddDialog";
 import { Desktop, Item, Recovery, Status, message } from "./api";
-import { taskName } from "./format";
+import type { BulkReport } from "./bulk";
+import { canPause, canRefresh, canRestart, taskName } from "./format";
 import { useI18n } from "./i18n";
 import { Modal } from "./ui";
 
-export function DeleteDialog({ item, onClose, onError, focusFallback }: {
-  item: Item;
-  onClose: () => void;
-  onError: (e: unknown) => void;
-  focusFallback: () => void;
-}) {
+/** Dialog is the one dialog the user has open. A task dialog closes when its task is gone. */
+export type Dialog =
+  | { kind: "add"; prefill: AddPrefill }
+  | { kind: "settings" | "backup" }
+  | { kind: "details" | "delete" | "reauth"; id: string }
+  | { kind: "remove"; items: Item[] }
+  | { kind: "report"; report: BulkReport };
+
+export function DeleteDialog({ item, onClose, onError }: { item: Item; onClose: () => void; onError: (e: unknown) => void }) {
   const { t } = useI18n();
-  const [files, setFiles] = useState(false);
+  // The download can finish while the dialog is open. Consent to delete the partial data is not
+  // consent to delete the finished file.
+  const label = item.status === Status.StatusCompleted ? "delete.file" : "delete.partial";
+  const [agreed, setAgreed] = useState("");
+  const files = agreed === label;
   const [busy, setBusy] = useState(false);
   const confirm = async () => {
     setBusy(true);
     try {
-      // The status may have changed since the dialog opened; pausing a
-      // stopped download is a harmless conflict.
-      await Desktop.Pause(item.id).catch(() => {});
-      // A paused runner may still be checkpointing; retry briefly.
-      for (let i = 0; ; i++) {
-        try {
-          await Desktop.Delete(item.id, files);
-          break;
-        } catch (err) {
-          if (i >= 20 || !/active/.test(message(err))) throw err;
-          await new Promise((r) => setTimeout(r, 150));
-        }
-      }
+      await Desktop.Delete(item.id, files); // stops a running transfer first
     } catch (err) {
       onError(err);
     }
@@ -37,42 +33,33 @@ export function DeleteDialog({ item, onClose, onError, focusFallback }: {
   };
   return (
     <Modal
-      icon={Trash2}
-      tone="danger"
       size="small"
       title={t("delete.title")}
       onClose={onClose}
-      focusFallback={focusFallback}
       footer={
         <>
           <button onClick={onClose} data-initial-focus>{t("common.cancel")}</button>
-          <button className="danger" disabled={busy} onClick={confirm}>
-            <Trash2 size={14} />
-            {t("delete.confirm")}
-          </button>
+          <button className="danger" disabled={busy} onClick={confirm}>{t("delete.confirm")}</button>
         </>
       }
     >
       <p className="filename">{taskName(item)}</p>
       <label className="check">
-        <input type="checkbox" checked={files} onChange={(e) => setFiles(e.target.checked)} />
-        {item.status === Status.StatusCompleted ? t("delete.file") : t("delete.partial")}
+        <input type="checkbox" checked={files} onChange={(e) => setAgreed(e.target.checked ? label : "")} />
+        {t(label)}
       </label>
     </Modal>
   );
 }
 
-export function ReauthDialog({ item, onClose, focusFallback }: {
-  item: Item;
-  onClose: () => void;
-  focusFallback: () => void;
-}) {
+export function ReauthDialog({ item, onClose }: { item: Item; onClose: () => void }) {
   const { t } = useI18n();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const id = useId();
-  const restartRequired = item.recovery === Recovery.RecoveryRestartRequired;
+  const restartable = canRestart(item);
+  const over = canRefresh(item) ? "" : t(canPause(item) ? "reauth.active" : "reauth.completed"); // while the dialog was open
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -93,27 +80,21 @@ export function ReauthDialog({ item, onClose, focusFallback }: {
 
   return (
     <Modal
-      icon={KeyRound}
-      tone="warn"
       title={t("reauth.title")}
       onClose={onClose}
-      focusFallback={focusFallback}
       footer={
         <>
           <button type="button" onClick={onClose}>{t("common.cancel")}</button>
-          {restartRequired && (
+          {restartable && (
             <button type="button" className="danger" disabled={busy} onClick={() => void run(() => Desktop.Restart(item.id))}>
               {t("reauth.restart")}
             </button>
           )}
-          <button type="submit" form={id + "-form"} className="primary" disabled={busy}>
-            <RotateCw size={14} />
-            {t("reauth.submit")}
-          </button>
+          <button type="submit" form={id + "-form"} className="primary" disabled={busy || !!over}>{t("reauth.submit")}</button>
         </>
       }
     >
-      {restartRequired && <p>{t("reauth.restartBody")}</p>}
+      {restartable && <p>{t(item.recovery === Recovery.RecoveryRestartRequired ? "reauth.restartBody" : "reauth.restartPage")}</p>}
       <p id={id + "-help"} className="muted">{t("reauth.body", { name: taskName(item) })}</p>
       <form id={id + "-form"} method="post" onSubmit={submit}>
         <label className="field" htmlFor={id}>
@@ -136,7 +117,7 @@ export function ReauthDialog({ item, onClose, focusFallback }: {
             autoCapitalize="none"
           />
         </label>
-        <p className="error-text" role="status">{error}</p>
+        <p className="form-error" role="status">{(!busy && over) || error}</p>
       </form>
     </Modal>
   );
@@ -144,24 +125,14 @@ export function ReauthDialog({ item, onClose, focusFallback }: {
 
 export function CountdownDialog({ action, left, onCancel }: { action: string; left: number; onCancel: () => void }) {
   const { t } = useI18n();
-  const shutdown = action === "shutdown";
   return (
     <Modal
-      icon={shutdown ? Power : Moon}
-      tone="warn"
       size="small"
       title={t("countdown.title")}
       onClose={onCancel}
-      footer={
-        <button className="primary" onClick={onCancel} data-initial-focus>
-          {t("common.cancel")}
-        </button>
-      }
+      footer={<button className="primary" onClick={onCancel} data-initial-focus>{t("common.cancel")}</button>}
     >
-      <div className="countdown">
-        <span className="countdown-num">{left}</span>
-        <p className="muted">{shutdown ? t("countdown.shutdown", { n: left }) : t("countdown.sleep", { n: left })}</p>
-      </div>
+      <p>{t(action === "shutdown" ? "countdown.shutdown" : "countdown.sleep", { n: left })}</p>
     </Modal>
   );
 }

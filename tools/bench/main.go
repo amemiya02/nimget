@@ -3,7 +3,7 @@
 // Command bench measures HTTP and HLS downloads against loopback servers.
 //
 // Modes:
-//   - Default: M1 performance gate (throughput >= 95% of aria2c when installed,
+//   - Default: performance gate (throughput >= 95% of aria2c when installed,
 //     < 1 CPU core at 1 Gbps, peak RSS < 100 MB).
 //   - -curl <path>: interleaved multi-round comparison across NimGet, aria2c, curl,
 //     and optional -baseline.

@@ -4,9 +4,8 @@ package transfer
 
 import (
 	"context"
-	cryptorand "crypto/rand"
-	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
@@ -73,8 +72,13 @@ func SleepBeforeRetry(ctx context.Context, attempt int, retryAfter string, base,
 		for i := 0; i < attempt && ceiling < maxBackoff; i++ {
 			ceiling *= 2
 		}
-		delay = FullJitter(min(ceiling, maxBackoff))
+		delay = rand.N(min(ceiling, maxBackoff) + 1)
 	}
+	return Sleep(ctx, delay)
+}
+
+// Sleep waits for delay or until ctx ends.
+func Sleep(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -106,18 +110,6 @@ func ParseRetryAfter(value string, now time.Time) time.Duration {
 		return t.Sub(now)
 	}
 	return -1
-}
-
-// FullJitter returns a cryptographically uniform duration in [0, ceiling].
-func FullJitter(ceiling time.Duration) time.Duration {
-	if ceiling <= 0 {
-		return 0
-	}
-	var b [8]byte
-	if _, err := cryptorand.Read(b[:]); err != nil {
-		return ceiling / 2
-	}
-	return time.Duration(binary.LittleEndian.Uint64(b[:]) % uint64(ceiling+1))
 }
 
 // StallTimer fires when a request receives nothing for its timeout. It starts

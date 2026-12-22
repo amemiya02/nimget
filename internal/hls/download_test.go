@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -19,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/filelock"
+	"github.com/amemiya02/nimget/internal/partialfile"
 )
 
 // server serves static files, counting requests per path. A hook may take
@@ -116,6 +119,10 @@ func destPath(t *testing.T) string { return filepath.Join(t.TempDir(), "out.ts")
 
 func assertFile(t *testing.T, dest string, want []byte) {
 	t.Helper()
+	// Other users and media servers read the library too, as with plain files.
+	if info, err := os.Stat(dest); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o644) {
+		t.Fatalf("finished file: %v, error %v; want mode 0644", info, err)
+	}
 	got, err := os.ReadFile(dest)
 	if err != nil {
 		t.Fatal(err)
@@ -458,9 +465,13 @@ func TestResume(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("first run: %v, want context.Canceled", err)
 	}
+	state, err := readWorkState(dest + ".hls")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var done []int
 	for i := range n {
-		if _, err := os.Stat(segPath(dest+".hls", i)); err == nil {
+		if _, err := os.Stat(segPath(dest+".hls", i)); err == nil || i < state.Segments {
 			done = append(done, i)
 		}
 	}
@@ -604,5 +615,162 @@ func TestHLSIFrameOnlyIsUnsupported(t *testing.T) {
 		if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unsupported playlist left output: %v", err)
 		}
+	}
+}
+
+// The login page of a network answers any request, so it must not end up in
+// the middle of a video. Servers that label segments as text/html do exist.
+func TestWebPageIsNoSegment(t *testing.T) {
+	s := newServer(t)
+	want := clearStream(s, 4)
+	s.setHook(func(w http.ResponseWriter, r *http.Request, hit int) bool {
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/s2.ts" && hit == 1 {
+			_, _ = w.Write([]byte("<!DOCTYPE html><title>Sign in</title>"))
+			return true
+		}
+		return false
+	})
+	dest := destPath(t)
+	if err := Download(t.Context(), s.URL+"/media.m3u8", dest, fastOpts(), nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dest, want)
+
+	for _, page := range []string{
+		"<html>Sign in</html>",
+		"\xef\xbb\xbf<!DOCTYPE html><title>Sign in</title>",
+		`<?xml version="1.0"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"></html>`,
+		`<meta http-equiv="refresh" content="0;url=http://10.0.0.1/login">`,
+		"<!DOCTYPE html>\n<title>Sign in</title>", // the first line is as long as a key
+	} {
+		s.setHook(func(w http.ResponseWriter, r *http.Request, _ int) bool {
+			w.Header().Set("Content-Type", "Text/HTML; charset=utf-8")
+			if r.URL.Path == "/s2.ts" {
+				line, rest, _ := strings.Cut(page, "\n")
+				if rest != "" {
+					_, _ = w.Write([]byte(line + "\n"))
+					_ = http.NewResponseController(w).Flush()
+					time.Sleep(20 * time.Millisecond)
+				}
+				_, _ = w.Write([]byte(strings.TrimPrefix(page, line+"\n")))
+			}
+			return r.URL.Path == "/s2.ts"
+		})
+		dest = destPath(t)
+		if err := Download(t.Context(), s.URL+"/media.m3u8", dest, fastOpts(), nil); !errors.Is(err, download.ErrWebPage) {
+			t.Fatalf("%q: error = %v; want ErrWebPage", page, err)
+		}
+	}
+}
+
+// One key in seven has no byte that marks it as binary, and scripts that serve
+// keys often label them as text/html.
+func TestKeyThatLooksLikeText(t *testing.T) {
+	for _, key := range []string{"0123456789abcdef", "<123456789abcdef"} {
+		t.Run(key, func(t *testing.T) { testKeyThatLooksLikeText(t, []byte(key)) })
+	}
+}
+
+func testKeyThatLooksLikeText(t *testing.T, key []byte) {
+	s, want := newServer(t), payload(1, 5000)
+	s.set("/k.key", key)
+	s.set("/s0.ts", encrypt(key, seqIV(0), want))
+	s.set("/media.m3u8", []byte("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\n#EXTINF:4,\ns0.ts\n#EXT-X-ENDLIST\n"))
+	s.setHook(func(w http.ResponseWriter, _ *http.Request, _ int) bool {
+		w.Header().Set("Content-Type", "text/html")
+		return false
+	})
+	dest := destPath(t)
+	if err := Download(t.Context(), s.URL+"/media.m3u8", dest, fastOpts(), nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dest, want)
+}
+
+// An expired link may lead to a short clip, which is a valid playlist too. In
+// the queue it does not replace the saved segments, while the same stream with
+// fresh links, whose plan has the same length, starts over by itself.
+func TestAnotherStreamKeepsTheSavedSegments(t *testing.T) {
+	s := newServer(t)
+	want := clearStream(s, 6)
+	s.setHook(func(w http.ResponseWriter, r *http.Request, _ int) bool {
+		if r.URL.Path == "/s4.ts" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return r.URL.Path == "/s4.ts"
+	})
+	dest, opts := destPath(t), fastOpts()
+	opts.Concurrency, opts.ResumeKey = 1, "task"
+	if err := Download(t.Context(), s.URL+"/media.m3u8", dest, opts, nil); err == nil {
+		t.Fatal("first run succeeded without its fifth segment")
+	}
+	s.setHook(nil)
+	saved, err := os.ReadFile(filepath.Join(dest+".hls", "assembly"))
+	if err != nil || len(saved) == 0 {
+		t.Fatalf("saved segments: %d bytes, %v", len(saved), err)
+	}
+	// Version 1.5.1 did not record the length of the plan. The next run adds it.
+	state := filepath.Join(dest+".hls", "state.json")
+	if data, err := os.ReadFile(state); err != nil || !bytes.Contains(data, []byte(`"planned":6,`)) {
+		t.Fatalf("state %s, %v; want the length of the plan", data, err)
+	} else if err := os.WriteFile(state, bytes.Replace(data, []byte(`"planned":6,`), nil, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.setHook(func(w http.ResponseWriter, r *http.Request, _ int) bool {
+		if r.URL.Path == "/s5.ts" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return r.URL.Path == "/s5.ts"
+	})
+	if err := Download(t.Context(), s.URL+"/media.m3u8", dest, opts, nil); err == nil {
+		t.Fatal("second run succeeded without its last segment")
+	}
+	s.setHook(nil)
+	if saved, err = os.ReadFile(filepath.Join(dest+".hls", "assembly")); err != nil {
+		t.Fatal(err)
+	}
+	s.set("/clip.ts", []byte("this link has expired"))
+	for _, segments := range []int{1, 7} {
+		s.set("/clip.m3u8", []byte("#EXTM3U\n"+strings.Repeat("#EXTINF:4,\nclip.ts\n", segments)+"#EXT-X-ENDLIST\n"))
+		if err := Download(t.Context(), s.URL+"/clip.m3u8", dest, opts, nil); !errors.Is(err, partialfile.ErrExists) {
+			t.Fatalf("clip of %d segments: %v, want partialfile.ErrExists", segments, err)
+		}
+	}
+	if again, err := os.ReadFile(filepath.Join(dest+".hls", "assembly")); err != nil || !bytes.Equal(again, saved) {
+		t.Fatalf("the refused clip changed the saved segments: %v", err)
+	}
+	if err := Download(t.Context(), s.URL+"/media.m3u8?token=2", dest, opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dest, want)
+}
+
+// After a refused source, the same playlist proves that the saved segments
+// still belong to the stream. Any other playlist leaves them alone.
+func TestRequireFreshResumesTheSamePlaylist(t *testing.T) {
+	s := newServer(t)
+	want := clearStream(s, 6)
+	s.setHook(func(w http.ResponseWriter, r *http.Request, _ int) bool {
+		if r.URL.Path == "/s4.ts" {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return r.URL.Path == "/s4.ts"
+	})
+	dest, opts := destPath(t), fastOpts()
+	opts.Concurrency, opts.ResumeKey, opts.RequireFresh = 1, "task", true
+	if err := Download(t.Context(), s.URL+"/media.m3u8", dest, opts, nil); err == nil {
+		t.Fatal("first run succeeded without its fifth segment")
+	}
+	s.setHook(nil)
+	if err := Download(t.Context(), s.URL+"/media.m3u8?token=2", dest, opts, nil); !errors.Is(err, partialfile.ErrExists) {
+		t.Fatalf("other playlist: %v, want partialfile.ErrExists", err)
+	}
+	if err := Download(t.Context(), s.URL+"/media.m3u8", dest, opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertFile(t, dest, want)
+	if n := s.count("/s0.ts"); n != 1 {
+		t.Fatalf("the first segment was fetched %d times, want once", n)
 	}
 }

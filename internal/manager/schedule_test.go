@@ -36,6 +36,12 @@ func (c *fakeClock) Set(hhmm string) {
 	c.mu.Unlock()
 }
 
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
 // blockingRunner holds every download until its context ends and records
 // the specs it was started with.
 func blockingRunner() *funcRunner {
@@ -100,6 +106,7 @@ func newHarness(t *testing.T, s settings.Settings, build func() []download.Item)
 	h.clock.Set("12:00")
 	m, err := manager.New(h.repo, h.runner, manager.Options{
 		Defaults: s, DownloadRoots: []string{root}, Now: h.clock.Now, FlushInterval: 5 * time.Millisecond,
+		MagnetLoopbackOnly: true,
 	})
 	if err != nil {
 		t.Fatal(err)

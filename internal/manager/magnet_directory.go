@@ -204,18 +204,29 @@ func sealMagnetDirectory(ctx context.Context, root *os.Root, stage *download.Mag
 	return errors.Join(tree.sync(stage.Entries), partialfile.SyncRoot(root))
 }
 
-func verifyMagnetDirectory(ctx context.Context, root *os.Root, name string, expected *download.MagnetObject) error {
+// openVerifiedTree opens an output directory that still holds exactly the
+// recorded files and folders. It does not read their contents.
+func openVerifiedTree(root *os.Root, name string, expected *download.MagnetObject) (*magnetTree, error) {
 	if expected.Digest != magnetManifestDigest(expected.Entries) {
-		return errors.New("the saved download directory manifest is inconsistent")
+		return nil, errors.New("the saved download directory manifest is inconsistent")
 	}
 	tree, err := openMagnetTree(root, name, expected)
+	if err != nil {
+		return nil, err
+	}
+	if err := tree.checkLayout(); err != nil {
+		_ = tree.Close()
+		return nil, err
+	}
+	return tree, nil
+}
+
+func verifyMagnetDirectory(ctx context.Context, root *os.Root, name string, expected *download.MagnetObject) error {
+	tree, err := openVerifiedTree(root, name, expected)
 	if err != nil {
 		return err
 	}
 	defer tree.Close()
-	if err := tree.checkLayout(); err != nil {
-		return err
-	}
 	files := make([]download.MagnetEntry, 0, len(expected.Entries))
 	for _, entry := range expected.Entries {
 		if !entry.Directory {
@@ -232,7 +243,7 @@ func verifyMagnetDirectory(ctx context.Context, root *os.Root, name string, expe
 		}
 		return nil
 	}
-	// Parallel multi-core file digest verification using cached directory roots (Winner 4B).
+	// Hash files in parallel.
 	vctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	ch := make(chan download.MagnetEntry)

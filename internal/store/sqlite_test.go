@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -71,6 +72,33 @@ func TestSQLiteStorePersistsDownloadLifecycle(t *testing.T) {
 	if len(items) != 1 || !reflect.DeepEqual(items[0], item) {
 		t.Fatalf("list = %+v; want [%+v]", items, item)
 	}
+}
+
+// The manager keeps its queue in memory and trusts these errors: a write that
+// reports the end of its context must not have been stored.
+func TestCanceledWritesAreNotStored(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "nimget.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stored, canceled := 0, 0
+	for i := range 1000 {
+		item := download.Item{ID: fmt.Sprint(i), URL: "https://example.com/f", Status: download.StatusQueued}
+		// Spread the deadlines over the time one write takes.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%250)*time.Microsecond)
+		createErr := db.Create(ctx, item)
+		cancel()
+		if _, err := db.Get(t.Context(), item.ID); (err == nil) != (createErr == nil) {
+			t.Fatalf("Create reported %v, but Get says %v", createErr, err)
+		}
+		if createErr == nil {
+			stored++
+		} else {
+			canceled++
+		}
+	}
+	t.Logf("%d stored, %d canceled", stored, canceled)
 }
 
 func TestSQLiteStoreReportsMissingDownload(t *testing.T) {

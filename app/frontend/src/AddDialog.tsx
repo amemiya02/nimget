@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ArrowDownToLine, ChevronRight, CircleAlert, Cookie, Folder, Layers, Link2, X } from "lucide-react";
+import { ChevronRight, X } from "lucide-react";
 import { Desktop, Request, message } from "./api";
 import { baseName, joinPath, looksLikeCurl, looksLikeMagnet, looksLikeURL, parseOptionalConnections, parseSpeed } from "./format";
 import { useI18n } from "./i18n";
@@ -26,12 +26,10 @@ type Props = {
   defaultDirectory: string;
   onClose: (keepDraft: boolean) => void;
   onStartNew: () => void;
-  onError: (err: unknown) => void;
-  focusFallback?: () => void;
 };
 
 /** AddDialog queues one download per URL line, or one from a cURL command. */
-export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, onClose, onStartNew, onError, focusFallback }: Props) {
+export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, onClose, onStartNew }: Props) {
   const { t } = useI18n();
   const [text, setText] = useState(prefill?.text ?? "");
   const [headers, setHeaders] = useState<Record<string, string>>({});
@@ -47,6 +45,7 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
+  const problem = useRef<HTMLParagraphElement>(null);
   const [batch, setBatch] = useState<BatchEntry[] | null>(null);
   const resultId = useId();
   const resultStatus = useRef<HTMLParagraphElement>(null);
@@ -134,15 +133,19 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
         if (looksLikeMagnet(url)) return new Request({ url, priority, directory: directory || undefined });
         const conns = parseOptionalConnections(connections);
         if (conns === null) throw new Error(t("details.connectionsError"));
+        const speedLimit = parseSpeed(limit);
+        if (speedLimit === null) throw new Error(t("common.speedError"));
         const req = new Request({
           url, priority,
           connections: conns,
-          speedLimit: parseSpeed(limit),
+          speedLimit,
           checksum: checksum.trim(),
         });
         if (Object.keys(headers).length && headerOrigin && originOf(url) === headerOrigin) req.headers = headers;
         if (fileName.trim() && !isBatch) {
-          req.destination = joinPath(directory || defaultDirectory, fileName.trim());
+          const folder = directory || defaultDirectory;
+          if (!folder) throw new Error(t("add.folderNeeded")); // the default one could not be read
+          req.destination = joinPath(folder, fileName.trim());
         } else if (directory) {
           req.directory = directory;
         }
@@ -172,7 +175,7 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
       }
     } catch (err) {
       setError(message(err));
-      onError(err);
+      requestAnimationFrame(() => problem.current?.scrollIntoView({ block: "nearest" })); // a small window may hide it
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -187,10 +190,8 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
 
   return (
     <Modal
-      icon={ArrowDownToLine}
       title={t("add.title")}
       onClose={close}
-      focusFallback={focusFallback}
       footer={
         <>
           {batch && !busy && (
@@ -203,7 +204,6 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
           </button>
           {!finished && (
             <button type="button" className="primary" disabled={!valid || busy} onClick={submit}>
-              <ArrowDownToLine size={14} />
               {batch ? t("add.retryRejected") : isBatch ? t("add.submitMany", { n: urls.length }) : t("add.submit")}
             </button>
           )}
@@ -221,14 +221,15 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
                 {entry.status === "accepted" ? (
                   <>
                     <strong>{t("add.accepted")}</strong>
-                    <div className="batch-url">{entry.url}</div>
-                    <small className="batch-task">{t("add.acceptedTask", { id: entry.id })}</small>
+                    <div className="path">{entry.url}</div>
+                    <span className="hint">{t("add.acceptedTask", { id: entry.id })}</span>
                   </>
                 ) : entry.status === "rejected" ? (
                   <>
                     <Field label={t("add.rejectedLink", { n: index + 1 })}>
                       <input
                         type="text"
+                        className="mono"
                         value={entry.url}
                         disabled={busy}
                         aria-describedby={`${resultId}-error-${index}`}
@@ -242,7 +243,7 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
                     <p className="form-error" id={`${resultId}-error-${index}`}>{entry.error}</p>
                   </>
                 ) : (
-                  <div className="batch-url">{entry.url}</div>
+                  <div className="path">{entry.url}</div>
                 )}
               </li>
             ))}
@@ -250,60 +251,47 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
         </>
       ) : (
         <Field label={t("add.urls")} hint={t("add.urlsHint")}>
-          <div className="input-icon top">
-            <Link2 size={15} />
-            <textarea
-              className="urls"
-              rows={3}
-              value={text}
-              onChange={(e) => {
-                setText(e.target.value);
-                if (error) setError("");
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  submit();
-                }
-              }}
-              placeholder="https://example.com/file.zip"
-              data-initial-focus
-              spellCheck={false}
-            />
-          </div>
+          <textarea
+            className="mono"
+            rows={3}
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              if (error) setError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+            placeholder="https://example.com/file.zip"
+            data-initial-focus
+            spellCheck={false}
+          />
         </Field>
       )}
 
-      {!batch && batchError && (
-        <div className="chip danger">
-          <CircleAlert size={14} />
-          {t("add.batchError", { error: batchError })}
-        </div>
-      )}
+      {!batch && batchError && <p className="form-error">{t("add.batchError", { error: batchError })}</p>}
       {!batch && expanded && expanded.length > 0 && (
-        <div className="chip">
-          <Layers size={14} />
-          <span className="ellipsis">{t("add.batch", { n: expanded.length, first: baseName(expanded[0]), last: baseName(expanded[expanded.length - 1]) })}</span>
-        </div>
+        <p className="info">{t("add.batch", { n: expanded.length, first: baseName(expanded[0]), last: baseName(expanded[expanded.length - 1]) })}</p>
       )}
       {headerCount > 0 && !magnetsOnly && (
-        <div className="chip">
-          <Cookie size={14} />
-          <span className="grow ellipsis" title={Object.keys(headers).join(", ")}>
+        <div className="info">
+          <span className="grow" title={Object.keys(headers).join(", ")}>
             {headerCount === 1 ? t("add.headers1", { origin: headerOrigin }) : t("add.headers", { n: headerCount, origin: headerOrigin })}
             {otherOrigins ? ` ${t("add.headersOther")}` : ""}
           </span>
-          <button className="icon ghost tiny" onClick={() => setHeaders({})} title={t("common.remove")} aria-label={t("common.remove")}>
-            <X size={12} />
+          <button className="icon ghost small" onClick={() => setHeaders({})} title={t("common.remove")} aria-label={t("common.remove")}>
+            <X size={14} />
           </button>
         </div>
       )}
 
       <Field label={t("add.saveTo")} plain>
         <div className="folder-picker">
-          <Folder size={15} />
           <span className={`grow ellipsis ${directory ? "" : "muted"}`} title={directory || defaultDirectory}>
-            {directory || (magnetsOnly ? defaultDirectory : t("add.categoryFolder", { dir: defaultDirectory }))}
+            {directory || (magnetsOnly || !defaultDirectory ? defaultDirectory : t("add.categoryFolder", { dir: defaultDirectory }))}
           </span>
           {directory && (
             <button className="small ghost" onClick={() => setDirectory("")}>
@@ -322,15 +310,16 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
         </Field>
       )}
 
-      <button className={`disclosure ${showOptions ? "open" : ""}`} onClick={() => setShowOptions(!showOptions)}>
+      <button className="ghost small disclosure" aria-expanded={showOptions} onClick={() => setShowOptions(!showOptions)}>
         <ChevronRight size={14} />
         {t("add.options")}
-        {optionsSet && !showOptions && <span className="dot-accent" />}
+        {optionsSet && !showOptions && <span className="dot" />}
       </button>
       {showOptions && (
-        <div className="options">
+        <>
           <Field label={t("add.priority")} plain>
             <Segmented
+              label={t("add.priority")}
               value={priority}
               onChange={setPriority}
               options={[
@@ -340,27 +329,25 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
               ]}
             />
           </Field>
-          {!magnetsOnly && <><div className="grid2">
-            <Field label={t("add.connections")}>
-              <input type="number" min={1} max={32} placeholder={t("add.default")} value={connections} onChange={(e) => setConnections(e.target.value)} />
-            </Field>
-            <Field label={t("add.speedLimit")}>
-              <input placeholder={t("add.speedHint")} value={limit} onChange={(e) => setLimit(e.target.value)} />
-            </Field>
-          </div>
-          <Field label={t("add.checksum")}>
-            <input className="mono" placeholder="sha256:…" value={checksum} onChange={(e) => setChecksum(e.target.value)} spellCheck={false} />
-          </Field>
-          </>}
-        </div>
+          {!magnetsOnly && (
+            <>
+              <div className="field-row">
+                <Field label={t("add.connections")}>
+                  <input type="number" min={1} max={32} placeholder={t("add.default")} value={connections} onChange={(e) => setConnections(e.target.value)} />
+                </Field>
+                <Field label={t("add.speedLimit")}>
+                  <input placeholder={t("add.speedHint")} value={limit} onChange={(e) => setLimit(e.target.value)} />
+                </Field>
+              </div>
+              <Field label={t("add.checksum")}>
+                <input className="mono" placeholder="sha256:…" value={checksum} onChange={(e) => setChecksum(e.target.value)} spellCheck={false} />
+              </Field>
+            </>
+          )}
+        </>
       )}
 
-      {error && (
-        <p className="form-error" role="status">
-          <CircleAlert size={14} />
-          {error}
-        </p>
-      )}
+      {error && <p className="form-error" role="alert" ref={problem}>{error}</p>}
     </Modal>
   );
 }

@@ -12,7 +12,9 @@ Set `NIMGET_TEST_BROWSER` to `msedge` or `chrome` to use that installed browser 
 
 Set `NIMGET_TEST_PORT` to a free loopback port when testing multiple worktrees concurrently. The default is `19245`.
 
-Playwright starts the frontend with Vite on loopback. In a `*.spec.ts` file under this directory, call `mockDesktop(page, { MethodName: handler })` before `page.goto("/")`. The helper supplies default startup responses and intercepts the Wails runtime transport. Tests can override individual Desktop methods while exercising the real frontend and generated bindings. Prefer queries by visible names and roles.
+Playwright starts the frontend with Vite on loopback. In a `*.spec.ts` file under this directory, call `mockDesktop(page, { MethodName: handler })` before `page.goto("/")`. The helper supplies default startup responses and intercepts the Wails runtime transport. Tests can override individual Desktop methods while exercising the real frontend and generated bindings. A `SetClipboard` handler receives the text of a Copy button. Prefer queries by visible names and roles.
+
+`extension-popup.spec.ts` renders the browser extension's popup from `extension/` with a stubbed `chrome` API, because the extension has no browser harness of its own.
 
 This harness covers desktop frontend interactions in a browser. Use service integration tests for persistence and use the native app for platform-specific behavior.
 
@@ -34,11 +36,11 @@ Pop-Location
 
 The Go test seeds SQLite with 2,000 download tasks, closes the store, and opens the service on an ephemeral loopback port. Four downloads use a controlled runner that reports 64 KiB every 100 ms. The authenticated list must return every seeded ID and live progress at least as recent as the updates already observed. The other tasks are completed, failed, or paused. The exported fixture contains the actual API list response.
 
-Playwright serves the production assets and stubs the Wails transport. It replays 128 progress events from the four active tasks in round-robin order, scheduled 25 ms apart. During playback it searches by name, applies a broader case-insensitive search, clears the query, and switches between Failed, Active, and All downloads. The test checks result counts and the final progress of the first task. Regular browser tests also cover keyboard paging, selection and actions across pages, focus restoration, status changes, and events that arrive during resync.
+Playwright serves the production assets and stubs the Wails transport. It replays 128 progress events from the four active tasks in round-robin order, scheduled 25 ms apart. During playback it searches by name, applies a broader case-insensitive search, clears the query, and switches between Failed, Active, and All downloads. The test checks result counts and the final progress of the first task. Regular browser tests also cover how the list grows by keyboard and scrolling, selection and actions beyond the mounted rows, focus restoration, status changes, and events that arrive during resync.
 
-### Recorded comparison for issue #15
+### Recorded comparison for issue #15 (historical)
 
-Baseline commit `1451b0ea4c548ee0cd0f9d3068eb4aa5df42bf8f`. Each side ran three times using headless Chrome 157.0.8103.51 with Playwright 1.65.1 and a 1280 × 720 viewport. The host ran Windows 11 build 26200 on an Intel Core i9-13900H with 32 GiB RAM, Go 1.27.4, and Node 26.13.1.
+These measurements describe the paged list that came before the current one, which mounts 100 rows and grows. Baseline commit `1451b0ea4c548ee0cd0f9d3068eb4aa5df42bf8f`. Each side ran three times using headless Chrome 157.0.8103.51 with Playwright 1.65.1 and a 1280 × 720 viewport. The host ran Windows 11 build 26200 on an Intel Core i9-13900H with 32 GiB RAM, Go 1.27.4, and Node 26.13.1.
 
 | Measurement | Baseline | With paging and memoized rows |
 | --- | ---: | ---: |

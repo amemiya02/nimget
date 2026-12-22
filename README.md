@@ -30,15 +30,15 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/nimget-desktop-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/nimget-desktop.png">
-    <img src="docs/assets/nimget-desktop.png" alt="NimGet desktop download queue showing active, paused, queued, and completed downloads" width="100%">
+    <img src="docs/assets/nimget-desktop.png" alt="NimGet desktop queue, grouped into downloading, queued, failed, paused, and completed downloads" width="100%">
   </picture>
 </p>
 
-<p align="center"><sub>Desktop queue in light and dark mode (follows GitHub appearance automatically). Compact and comfortable row density are configurable in Settings.</sub></p>
+<p align="center"><sub>Desktop queue in light and dark mode (follows GitHub appearance automatically).</sub></p>
 
 ## What NimGet does
 
-- Splits HTTP(S) files across up to 32 parallel connections, steals remaining byte ranges from slow connections, and resumes eligible transfers from verified checkpoints after a crash or restart.
+- Splits HTTP(S) files across up to 32 parallel connections, steals remaining byte ranges from slow connections, and resumes eligible transfers from verified checkpoints after a crash or restart. A lost connection retries by itself.
 - Manages persistent queues in SQLite with priorities, per-host connection caps, global and per-task speed limits, time-window schedules, and bulk actions across thousands of entries.
 - Downloads public BitTorrent v1, v2, and hybrid magnet links with parallel piece verification, and streams AES-128-CBC HLS playlists directly in order with optional FFmpeg MP4 conversion ([supported downloads](docs/usage.md)).
 - Pairs with Chrome and Edge via a Manifest V3 companion extension for manual link handoff, optional automatic download capture, and authenticated website sessions ([browser handoff](docs/browser-handoff.md)).
@@ -59,20 +59,20 @@
 
 ### Mainstream downloader comparison (macOS, Apple M4 Pro)
 
-Measured with `tools/bench -suite -gate` on loopback with rotating interleaved rounds, isolated proxy settings, OS-reported CPU time and peak RSS, and SHA-256 verification on every output. Clients tested: NimGet, curl 8.14.1, GNU Wget 1.25.0, and yt-dlp 2026.08.19 (`aria2c`, `axel`, and `wget2` are also supported and auto-discovered when installed).
+Medians of five rounds of `tools/bench -suite` on December 22, 2026: loopback, clients in rotating order, no proxy, CPU time and peak RSS as reported by the OS, and SHA-256 verification of every output. Clients: NimGet with up to 16 connections, curl 8.14.1, GNU Wget 1.25.0, and yt-dlp 2026.08.19 (`aria2c`, `axel`, and `wget2` join in when installed).
 
 | Scenario | NimGet | curl (1) | wget (1) | yt-dlp |
 | --- | ---: | ---: | ---: | ---: |
-| Throttled CDN (32 MiB, 4 MiB/s/conn, 15 ms RTT) | **0.59 s** (53.8 MiB/s) | 8.01 s (4.0 MiB/s) | 8.01 s (4.0 MiB/s) | 8.56 s (3.7 MiB/s) |
-| Straggler edge (32 MiB, one 0.5 MiB/s stream) | **3.94 s** (8.1 MiB/s) | 8.02 s (4.0 MiB/s) | 8.02 s (4.0 MiB/s) | 8.46 s (3.8 MiB/s) |
-| Uncapped loopback (512 MiB, full `fsync` on NimGet) | **0.26 s** (1,979 MiB/s) | 0.33 s (1,571 MiB/s) | 0.14 s (3,565 MiB/s)\* | 0.54 s (943 MiB/s) |
-| Non-range fallback (128 MiB, 7 rounds) | **0.06 s** (2,256 MiB/s) | 0.08 s (1,527 MiB/s) | 0.04 s (3,309 MiB/s)\* | 0.40 s (317 MiB/s) |
-| AES-128-CBC HLS (64 x 256 KiB MPEG-TS, 8 workers) | **0.06 s** (270 MiB/s) | n/a | n/a | 0.60 s (26.7 MiB/s) |
+| Throttled CDN (64 MiB, 4 MiB/s/conn, 15 ms RTT) | **1.06 s** (60.1 MiB/s) | 16.01 s (4.0 MiB/s) | 16.02 s (4.0 MiB/s) | 16.42 s (3.9 MiB/s) |
+| Straggler edge (64 MiB, one 0.5 MiB/s stream) | **4.44 s** (14.4 MiB/s) | 16.01 s (4.0 MiB/s) | 16.02 s (4.0 MiB/s) | 16.42 s (3.9 MiB/s) |
+| Uncapped loopback (512 MiB) | 0.29 s (1,789 MiB/s) | 0.37 s (1,373 MiB/s)\* | **0.17 s** (2,997 MiB/s)\* | 0.58 s (889 MiB/s) |
+| Non-range fallback (128 MiB) | 0.19 s (675 MiB/s) | 0.09 s (1,362 MiB/s)\* | **0.05 s** (2,427 MiB/s)\* | 0.42 s (308 MiB/s) |
+| AES-128-CBC HLS (64 x 256 KiB MPEG-TS, 8 workers) | **0.04 s** (427 MiB/s) | n/a | n/a | 0.55 s (29.1 MiB/s) |
 
-- On the throttled CDN workload, NimGet runs 13.5x faster than curl and wget while using 0.27 CPU cores normalized to 1 Gbps (versus 0.49 for curl and 2.00 for yt-dlp).
-- On the 512 MiB uncapped gate, NimGet uses 0.04 CPU cores at 1 Gbps (gate: under 1.0) and 34.8 MB peak RSS (gate: under 100 MB).
-- On encrypted AES-128-CBC HLS, NimGet's in-order sliding-window streamer runs 10.1x faster than yt-dlp, using 16x less CPU (0.29 vs 4.61 cores at 1 Gbps) and half the peak RSS (38.4 MB vs 76.5 MB).
-- \*`wget` and `curl` exit without calling `fsync()`. NimGet syncs both the file and its parent directory before placing the completed download.
+- On the throttled CDN, NimGet is 15x faster than curl and wget and needs 0.21 CPU cores per 1 Gbps (curl 0.43, yt-dlp 0.98).
+- On the 512 MiB transfer it needs 0.05 CPU cores per 1 Gbps and 36.9 MB peak RSS (gates: 1.0 core and 100 MB).
+- On encrypted HLS it is 14.7x faster than yt-dlp, with 1/17 of its CPU time and half its memory (39.1 MB against 77.3 MB).
+- \*`curl` and `wget` exit without `fsync()`. NimGet syncs the file and its folder before the finished download appears under its name.
 
 ### Windows 11 comparison against aria2 and curl
 
@@ -85,35 +85,32 @@ On Windows 11 (Intel Core i9-13900H, NTFS SSD, five rotating rounds per test), N
 
 Public download speeds vary by server and network. Full methodology, Windows measurements, and reproduction commands are in [docs/http-benchmarks.md](docs/http-benchmarks.md).
 
-### Queue, engine, and UI micro-benchmarks
+### Queue micro-benchmarks
 
-| Hot path | Measured cost |
+Medians of at least six runs of `go test -run '^$' -bench . -benchmem ./internal/manager ./internal/magnet` on the same machine:
+
+| Operation | Measured cost |
 | --- | ---: |
-| Pending-queue check (`HasPending`, 2,000 tasks) | 17.6 ns (0 allocs) |
-| Queue scheduler pass (`schedule`, 2,000 tasks) | 14.9 ns (0 allocs) |
-| Orphan requeue scan (`requeueOrphans`, 2,000 tasks) | 14.7 ns (0 allocs) |
-| Queue snapshot read (`List`, 2,000 tasks) | 59.2 us (2 allocs) |
-| Destination collision add (12,000+ collisions, incl. SQLite) | 102 us (275 allocs) |
-| Unlimited rate-limiter hot path (16 MiB, 8 workers) | 3.02 us |
-| Parallel magnet directory verification (16 MiB) | 1.16 ms (14.47 GB/s) |
-| Frontend queue store burst (500 events, 10,000 tasks) | 0.135 ms |
-| Frontend filter switch (500 switches, 10,000 tasks) | 0.014 ms |
+| Read the queue (2,000 downloads) | 0.09 ms (1 alloc) |
+| Add a download to a queue of 2,000, saved to SQLite | 0.10 ms |
+| Pause or resume 100 downloads at once, saved to SQLite | 0.74 ms |
+| Verify 16 MiB of a magnet download | 10.6 ms (1.48 GiB/s) |
 
 ## Verification and tests
 
 Every release check runs against the Go core, Wails desktop host, browser extension, React UI, and CLI benchmark harness:
 
-| Suite | Command | Result |
-| --- | --- | --- |
-| Go core, CLI, and 32 randomized property tests | `go vet ./... && go test -race ./...` | Pass (all 20+ packages, race detector enabled) |
-| Wails desktop host (`app/`) | `cd app && go vet -tags production ./... && go test ./...` | Pass |
-| Browser extension unit and property tests | `node --test tests/extension/*.test.mjs` | 29/29 pass |
-| Desktop UI E2E and property tests | `cd app/frontend && npm run build && npx playwright test` | 56/56 pass |
-| Live 2,000-task UI stress benchmark | `NIMGET_QUEUE_FIXTURE=... npx playwright test tests/large-queue-benchmark.spec.ts` | Pass (209 ms ready, 0 long tasks, 201 ms script time across 128 live updates) |
-| Mainstream downloader benchmark suite | `go test -race -count=1 ./tools/bench` | 6/6 pass (SHA-256 parity + CPU/RSS gates) |
-| CLI build isolation | `go list -deps ./cmd/nimget \| grep -i wails` | Clean (no Wails dependency in CLI) |
+| Suite | Command |
+| --- | --- |
+| Go core and CLI, with the race detector | `go vet ./... && go test -race ./...` |
+| Wails desktop host (`app/`) | `cd app && go vet -tags production ./... && go test -tags production ./...` |
+| Browser extension | `node --test tests/extension/*.test.mjs` |
+| Desktop UI and extension popup in a real browser | `cd app/frontend && npm run build && npx playwright test` |
+| Live 2,000-task UI stress benchmark | `NIMGET_QUEUE_FIXTURE=... npx playwright test tests/large-queue-benchmark.spec.ts` |
+| Downloader comparison harness | `go test -race -count=1 ./tools/bench` |
+| CLI build isolation | `go list -deps ./cmd/nimget \| grep -i wails` (prints nothing) |
 
-The 42 property-based test suites across Go (`internal/proptest`), the extension, and Playwright guard every historical bug fix, including filename sanitization on Windows reserved names, dangling-symlink confinement, AES-128-CBC streaming alignment, multi-header `Content-Encoding`, cURL quoting and header-injection checks, SQLite URI path escaping, and keyring-less manual proxy fail-closed startup.
+Property-based tests in Go (`internal/proptest`), the extension, and Playwright cover input that examples miss, including filename sanitization on Windows reserved names, dangling-symlink confinement, AES-128-CBC streaming alignment, multi-header `Content-Encoding`, cURL quoting and header-injection checks, SQLite URI path escaping, and keyring-less manual proxy fail-closed startup.
 
 ## Install on Windows
 
@@ -129,7 +126,7 @@ Verify the image with `shasum -a 256 NimGet-*.dmg`, open it, and drag NimGet to 
 
 1. Open NimGet, select **New download** (`Cmd+N` or `Ctrl+N`), and paste an HTTP(S) URL, batch pattern (`img[001-120].jpg`), magnet link, or "Copy as cURL" command.
 2. For Chrome or Edge, download the Chromium extension ZIP from the same release and follow the [browser pairing guide](docs/browser-pairing.md).
-3. Select **Check for updates** in the sidebar to check GitHub releases. NimGet verifies the installer checksum before moving it to completed downloads.
+3. Select **Settings**, **General**, **Check now** to check GitHub releases. NimGet verifies the installer checksum before moving it to completed downloads.
 
 ## Command-line usage
 

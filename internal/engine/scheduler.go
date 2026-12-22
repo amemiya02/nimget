@@ -1,7 +1,9 @@
 package engine
 
 import (
-	"sort"
+	"cmp"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,10 +48,8 @@ func (s *segment) window(limit int64) (cursor, n int64) {
 	return c, min(limit, s.end.Load()-c)
 }
 
-// advance records n written bytes and reports whether the segment is done.
-func (s *segment) advance(n int64) bool {
-	return s.cursor.Add(n) >= s.end.Load()
-}
+// advance records n written bytes.
+func (s *segment) advance(n int64) { s.cursor.Add(n) }
 
 func (s *segment) resetSample(now time.Time) {
 	s.started.Store(now.UnixNano())
@@ -61,6 +61,7 @@ func (s *segment) resetSample(now time.Time) {
 // bufferSize <= minSplit a steal can never cut through a write in progress.
 type scheduler struct {
 	mu       sync.Mutex
+	released sync.Cond // signals that a segment left active
 	pending  []interval
 	active   map[*segment]struct{}
 	minSplit int64
@@ -69,6 +70,8 @@ type scheduler struct {
 // newScheduler pre-splits the remaining intervals so that up to connections
 // requests can start without stealing from each other.
 func newScheduler(remaining []interval, minSplit int64, connections int) *scheduler {
+	s := &scheduler{active: make(map[*segment]struct{}), minSplit: minSplit}
+	s.released.L = &s.mu
 	if len(remaining) == 1 {
 		// Recursive halving leaves ranges twice as large as others when the
 		// worker count is between powers of two. Start them all with equal
@@ -76,20 +79,19 @@ func newScheduler(remaining []interval, minSplit int64, connections int) *schedu
 		span := remaining[0]
 		pieces := min(int64(connections), max(1, span.size()/minSplit))
 		size, extra := span.size()/pieces, span.size()%pieces
-		pending := make([]interval, 0, pieces)
 		start := span.Start
 		for i := range pieces {
 			end := start + size
 			if i < extra {
 				end++
 			}
-			pending = append(pending, interval{start, end})
+			s.pending = append(s.pending, interval{start, end})
 			start = end
 		}
-		return &scheduler{pending: pending, active: make(map[*segment]struct{}), minSplit: minSplit}
+		return s
 	}
 
-	s := &scheduler{pending: append([]interval(nil), remaining...), active: make(map[*segment]struct{}), minSplit: minSplit}
+	s.pending = slices.Clone(remaining)
 	for len(s.pending) < connections {
 		i := s.largestPending()
 		if i < 0 || s.pending[i].size() < 2*minSplit {
@@ -100,8 +102,12 @@ func newScheduler(remaining []interval, minSplit int64, connections int) *schedu
 		s.pending[i] = interval{iv.Start, mid}
 		s.pending = append(s.pending, interval{mid, iv.End})
 	}
-	sort.Slice(s.pending, func(a, b int) bool { return s.pending[a].Start < s.pending[b].Start })
+	sortIntervals(s.pending)
 	return s
+}
+
+func sortIntervals(intervals []interval) {
+	slices.SortFunc(intervals, func(a, b interval) int { return cmp.Compare(a.Start, b.Start) })
 }
 
 func (s *scheduler) largestPending() int {
@@ -116,7 +122,7 @@ func (s *scheduler) largestPending() int {
 
 // next returns the next segment to fetch: the lowest pending interval, or else
 // the upper half of the active segment with the most bytes left. It returns
-// nil when nothing is left to hand out.
+// nil when there is nothing to hand out now; wait tells whether there will be.
 func (s *scheduler) next() *segment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -134,17 +140,15 @@ func (s *scheduler) next() *segment {
 			victim, most = seg, r
 		}
 	}
-	if victim == nil || most < 2*s.minSplit {
+	if victim == nil {
 		return nil
 	}
-	c := victim.cursor.Load()
-	e := victim.end.Load()
-	r := e - c
-	if r < 2*s.minSplit {
+	c, end := victim.cursor.Load(), victim.end.Load()
+	if end-c < 2*s.minSplit {
 		return nil
 	}
-	mid := c + r/2
-	stolen := newSegment(mid, e)
+	mid := c + (end-c)/2
+	stolen := newSegment(mid, end)
 	victim.end.Store(mid)
 	s.active[stolen] = struct{}{}
 	return stolen
@@ -157,8 +161,20 @@ func (s *scheduler) release(seg *segment) {
 	delete(s.active, seg)
 	if c, e := seg.cursor.Load(), seg.end.Load(); c < e {
 		s.pending = append(s.pending, interval{c, e})
-		sort.Slice(s.pending, func(a, b int) bool { return s.pending[a].Start < s.pending[b].Start })
+		sortIntervals(s.pending)
 	}
+	s.released.Broadcast()
+}
+
+// wait blocks while other connections hold all the work, because a failed one
+// gives its range back. It reports false once every byte is written.
+func (s *scheduler) wait() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.pending) == 0 && len(s.active) > 0 {
+		s.released.Wait()
+	}
+	return len(s.pending) > 0
 }
 
 // remaining lists every byte range not yet written, sorted by offset. Bytes a
@@ -167,13 +183,13 @@ func (s *scheduler) release(seg *segment) {
 func (s *scheduler) remaining() []interval {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := append([]interval(nil), s.pending...)
+	out := slices.Clone(s.pending)
 	for seg := range s.active {
 		if c, e := seg.cursor.Load(), seg.end.Load(); c < e {
 			out = append(out, interval{c, e})
 		}
 	}
-	sort.Slice(out, func(a, b int) bool { return out[a].Start < out[b].Start })
+	sortIntervals(out)
 	return out
 }
 
@@ -181,11 +197,7 @@ func (s *scheduler) remaining() []interval {
 func (s *scheduler) segments() []*segment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]*segment, 0, len(s.active))
-	for seg := range s.active {
-		out = append(out, seg)
-	}
-	return out
+	return slices.Collect(maps.Keys(s.active))
 }
 
 func totalSize(intervals []interval) int64 {

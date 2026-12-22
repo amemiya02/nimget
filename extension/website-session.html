@@ -7,20 +7,20 @@
   <link rel="stylesheet" href="popup.css">
   <script type="module" src="website-session-prompt.js"></script>
 </head>
-<body class="website-session-page">
+<body class="session-page">
   <main>
-    <header class="popup-head">
-      <img class="popup-logo" src="icons/icon-48.png" alt="">
+    <header>
+      <img src="icons/icon-48.png" alt="">
       <h1 id="website-session-title">NimGet</h1>
     </header>
     <section id="website-session-choice" hidden>
       <p id="website-session-description"></p>
-      <div class="session-actions">
-        <button type="button" id="use-website-session"></button>
+      <div class="actions">
+        <button type="button" class="primary" id="use-website-session"></button>
         <button type="button" id="send-without-session"></button>
       </div>
     </section>
-    <p id="website-session-result" class="handoff-result" role="status"></p>
+    <p id="website-session-result" role="status"></p>
   </main>
 </body>
 </html>

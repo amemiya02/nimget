@@ -32,7 +32,7 @@ test("selects tasks by keyboard and reports applied, failed, and ineligible outc
       if (id === "running") return { id, error: "Download already finished" };
       if (action === "pause" && item.status === "queued") item.status = "paused";
       else if (action === "resume" && item.status === "paused") item.status = "queued";
-      else if (action === "retry" && item.status === "failed" && !item.recovery) item.status = "queued";
+      else if (action === "retry" && item.status === "failed") item.status = "queued";
       else throw new Error("Unexpected action for " + id);
       return { id };
     }),
@@ -48,18 +48,22 @@ test("selects tasks by keyboard and reports applied, failed, and ineligible outc
   await expect(page.getByText("6 selected")).toBeVisible();
 
   const toolbar = page.getByRole("group", { name: "Selected tasks" });
-  await toolbar.getByRole("button", { name: "Pause (2 of 6)" }).press("Enter");
-  const outcomes = page.getByRole("region", { name: "Bulk action results" });
-  await expect(outcomes).toContainText("1 succeeded, 1 failed, 4 skipped");
-  await expect(outcomes.getByRole("listitem").filter({ hasText: "queued.zip" })).toContainText("Succeeded");
-  await expect(outcomes.getByRole("listitem").filter({ hasText: "running.zip" })).toContainText("Download already finished");
-  await expect(outcomes.getByRole("listitem").filter({ hasText: "finished.zip" })).toContainText("Skipped");
-  await expect(toolbar.getByRole("button", { name: "Resume (2 of 6)" })).toBeEnabled();
-  await toolbar.getByRole("button", { name: "Resume (2 of 6)" }).press("Enter");
-  await expect(outcomes).toContainText("2 succeeded, 0 failed, 4 skipped");
-  await toolbar.getByRole("button", { name: "Retry (1 of 6)" }).press("Enter");
-  await expect(outcomes.getByRole("listitem").filter({ hasText: "recovery.zip" })).toContainText("Skipped");
-  await expect(toolbar.getByRole("button", { name: "Retry (0 of 6)" })).toBeDisabled();
+  await toolbar.getByRole("button", { name: "Pause (2)" }).press("Enter");
+  const notices = page.getByRole("region", { name: "Notifications" });
+  await expect(notices.getByRole("alert")).toContainText("1 paused, 1 failed");
+  await notices.getByRole("button", { name: "Details" }).press("Enter");
+  const outcomes = page.getByRole("dialog", { name: "Bulk action results" });
+  await expect(outcomes.getByRole("listitem")).toHaveCount(1);
+  await expect(outcomes.getByRole("listitem")).toContainText("running.zip");
+  await expect(outcomes.getByRole("listitem")).toContainText("Download already finished");
+  await page.keyboard.press("Escape");
+  await notices.getByRole("button", { name: "Dismiss" }).press("Enter");
+  await expect(toolbar.getByRole("button", { name: "Resume (2)" })).toBeEnabled();
+  await toolbar.getByRole("button", { name: "Resume (2)" }).press("Enter");
+  await expect(notices).toContainText("2 resumed");
+  await toolbar.getByRole("button", { name: "Retry (2)" }).press("Enter");
+  await expect(notices).toContainText("2 retried");
+  await expect(toolbar.getByRole("button", { name: "Retry (0)" })).toBeDisabled();
 });
 
 test("scopes selection to the current filters and drops rows that leave the view", async ({ page }) => {
@@ -86,8 +90,8 @@ test("scopes selection to the current filters and drops rows that leave the view
   await page.getByRole("button", { name: /^Paused/ }).click();
   await expect(selectAll).not.toBeChecked();
   await selectAll.check();
-  await page.getByRole("button", { name: "Resume (1 of 1)" }).click();
-  await expect(page.getByRole("region", { name: "Bulk action results" })).toContainText("1 succeeded, 0 failed, 0 skipped");
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Notifications" })).toContainText("1 resumed");
   await expect(page.getByRole("checkbox", { name: "Select paused.zip" })).toHaveCount(0);
   await page.getByRole("button", { name: /^All Downloads/i }).click();
   await expect(page.getByRole("checkbox", { name: "Select paused.zip" })).not.toBeChecked();
@@ -118,48 +122,47 @@ test("requires an explicit record-only or file deletion choice and refreshes par
   });
   await page.goto("/");
   await page.getByRole("checkbox", { name: "Select record.zip" }).check();
-  await page.getByRole("button", { name: "Remove (1 of 1)" }).press("Enter");
+  await page.getByRole("button", { name: "Remove", exact: true }).press("Enter");
   const dialog = page.getByRole("dialog", { name: "Remove selected downloads?" });
   await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   expect(actions).toEqual([]);
 
-  await page.getByRole("button", { name: "Remove (1 of 1)" }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
   await dialog.getByRole("button", { name: "Remove records only" }).click();
   await expect(page.getByRole("checkbox", { name: "Select record.zip" })).toHaveCount(0);
-  const notice = page.getByRole("region", { name: "Bulk deletion result" });
-  await expect(notice).toContainText("Local files were kept");
+  const notices = page.getByRole("region", { name: "Notifications" });
+  await expect(notices).toContainText("1 removed, files kept");
   expect(actions).toEqual([["remove-records", ["record"]]]);
 
+  // A running download can be removed too: the service stops it first.
   await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
-  await page.getByRole("button", { name: "Remove (2 of 3)" }).click();
-  await expect(dialog).toContainText("2 of 3 selected tasks");
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect(dialog).toContainText("3 of 3 selected tasks");
   await dialog.getByRole("button", { name: "Remove records and delete files" }).click();
-  await expect(notice).toContainText("1 succeeded · 1 failed · 1 skipped");
+  const notice = notices.getByRole("alert");
+  await expect(notice).toContainText("3 removed, 1 with files left behind");
   await expect(notice).not.toContainText("locked.zip");
   await page.clock.fastForward(10_000);
   const detailsButton = notice.getByRole("button", { name: "Details" });
   await detailsButton.click();
-  const outcomes = page.getByRole("dialog", { name: "Bulk deletion results" });
+  const outcomes = page.getByRole("dialog", { name: "Bulk action results" });
+  await expect(outcomes.getByRole("listitem")).toHaveCount(1);
   const locked = outcomes.getByRole("listitem").filter({ hasText: "locked.zip" });
   await expect(locked).toContainText("File cleanup failed");
   await expect(locked).toContainText("Download record removed. File is in use");
-  await expect(outcomes.getByRole("listitem").filter({ hasText: "busy.zip" })).toContainText("Skipped");
-  await expect(outcomes.getByText("removed.zip", { exact: true })).toBeHidden();
-  await outcomes.getByText("Show 1 successful item").click();
-  await expect(outcomes.getByText("removed.zip", { exact: true })).toBeVisible();
+  await expect(locked).toContainText("C:\\Downloads\\locked.zip");
   await page.keyboard.press("Escape");
   await expect(detailsButton).toBeFocused();
-  await notice.getByRole("button", { name: "Dismiss bulk action results" }).press("Enter");
+  await notice.getByRole("button", { name: "Dismiss" }).press("Enter");
   await expect(notice).toBeHidden();
   await expect(page.getByRole("textbox")).toBeFocused();
-  await expect(page.getByRole("checkbox", { name: "Select locked.zip" })).toHaveCount(0);
-  await expect(page.getByRole("checkbox", { name: "Select busy.zip" })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: /^Select .*\.zip$/ })).toHaveCount(0);
   expect(actions).toHaveLength(2);
   expect(actions[1][0]).toBe("remove-files");
-  expect(actions[1][1]).toEqual(expect.arrayContaining(["locked", "removed"]));
-  expect(actions[1][1]).toHaveLength(2);
+  expect(actions[1][1]).toEqual(expect.arrayContaining(["busy", "locked", "removed"]));
+  expect(actions[1][1]).toHaveLength(3);
 });
 
 test("keeps removal scoped to tasks still visible and eligible after confirmation opens", async ({ page }) => {
@@ -178,7 +181,7 @@ test("keeps removal scoped to tasks still visible and eligible after confirmatio
   await page.goto("/");
   await page.getByRole("button", { name: /^Active/ }).click();
   await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
-  await page.getByRole("button", { name: "Remove (2 of 3)" }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Remove selected downloads?" });
 
   finished.status = "completed";
@@ -190,13 +193,13 @@ test("keeps removal scoped to tasks still visible and eligible after confirmatio
     }
   }, [finished, running]);
 
-  await expect(dialog).toContainText("1 of 3 selected tasks");
+  await expect(dialog).toContainText("2 of 3 selected tasks");
   await dialog.getByRole("button", { name: "Remove records and delete files" }).click();
-  await expect(page.getByRole("region", { name: "Bulk deletion result" })).toContainText("1 succeeded · 2 skipped");
-  expect(actions).toEqual([["remove-files", [waiting.id]]]);
+  await expect(page.getByRole("region", { name: "Notifications" })).toContainText("2 removed, 1 skipped");
+  expect(actions).toEqual([["remove-files", [running.id, waiting.id]]]);
 });
 
-test("shows successful deletion as a timed notification with details still available from the menu", async ({ page }) => {
+test("shows successful deletion as a notification that leaves unless it is in use", async ({ page }) => {
   await page.clock.install();
   let items = [task("finished", "completed")];
   await mockDesktop(page, {
@@ -208,27 +211,22 @@ test("shows successful deletion as a timed notification with details still avail
   });
   await page.goto("/");
   await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
-  await page.getByRole("button", { name: "Remove (1 of 1)" }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
   await page.getByRole("button", { name: "Remove records and delete files" }).click();
 
-  const notice = page.getByRole("region", { name: "Bulk deletion result" });
-  await expect(notice).toContainText("Removed 1 download record");
-  await expect(notice).toContainText("File cleanup complete");
-  await expect(notice).not.toContainText("finished.zip");
+  const notice = page.getByRole("region", { name: "Notifications" }).getByText("1 removed", { exact: true });
+  await expect(notice).toBeVisible();
+  await expect(page.getByRole("region", { name: "Notifications" })).not.toContainText("finished.zip");
   await notice.hover();
   await page.clock.fastForward(10_000);
   await expect(notice).toBeVisible();
-  await notice.getByRole("button", { name: "Details" }).focus();
+  await page.getByRole("button", { name: "Dismiss" }).focus();
   await page.mouse.move(0, 0);
   await page.clock.fastForward(10_000);
   await expect(notice).toBeVisible();
   await page.getByRole("textbox").focus();
-  await page.clock.fastForward(8_001);
+  await page.clock.fastForward(4_001);
   await expect(notice).toBeHidden();
-
-  await page.getByRole("button", { name: "More", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Latest deletion result" }).click();
-  await expect(page.getByRole("dialog", { name: "Bulk deletion results" })).toContainText("finished.zip");
 });
 
 test("keeps unconfirmed deletion outcomes available after a request error", async ({ page }) => {
@@ -239,14 +237,14 @@ test("keeps unconfirmed deletion outcomes available after a request error", asyn
   });
   await page.goto("/");
   await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
-  await page.getByRole("button", { name: "Remove (1 of 1)" }).click();
+  await page.getByRole("button", { name: "Remove", exact: true }).click();
   await page.getByRole("button", { name: "Remove records and delete files" }).click();
 
-  const notice = page.getByRole("region", { name: "Bulk deletion result" });
+  const notice = page.getByRole("region", { name: "Notifications" }).getByRole("alert");
   await expect(notice).toContainText("1 unconfirmed");
   await page.clock.fastForward(10_000);
   await notice.getByRole("button", { name: "Details" }).click();
-  const outcomes = page.getByRole("dialog", { name: "Bulk deletion results" });
+  const outcomes = page.getByRole("dialog", { name: "Bulk action results" });
   await expect(outcomes).toContainText("Response unavailable");
   await expect(outcomes.getByRole("listitem").filter({ hasText: "finished.zip" })).toContainText("Unconfirmed");
 });

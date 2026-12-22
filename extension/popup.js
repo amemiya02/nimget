@@ -38,9 +38,9 @@ function renderRetryList(list, rows) {
 function render(result, failure) {
   const state = labels[result.status] ?? "disconnected";
   const pending = state === "pending";
-  status.closest(".status-card")?.setAttribute("data-state", failure ? "error" : state);
+  status.dataset.state = failure ? "error" : state;
   setText(status, t(state));
-  setText(details, t(failure ?? `${state}Detail`));
+  setText(details, state === "connected" ? "" : t(failure ?? `${state}Detail`));
   confirmation.hidden = !pending;
   setText(requestId, pending ? t("requestId", result.id.slice(-6)) : "");
   setText(code, pending ? result.code : "");
@@ -105,6 +105,7 @@ function renderHandoffRetry(record) {
     item.append(feedback);
   }
   const actions = document.createElement("div");
+  actions.className = "actions";
   for (const [type, key] of [["retryManualHandoff", "handoffRetry"], ["forgetManualHandoff", "handoffForget"]]) {
     const button = document.createElement("button");
     button.type = "button";

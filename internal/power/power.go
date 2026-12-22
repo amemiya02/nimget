@@ -1,6 +1,6 @@
 // Package power puts the computer to sleep or shuts it down when the queue
-// is done (DESIGN.md milestone M4). It runs the platform's own tools, so no
-// privileges beyond the user's are needed.
+// is done. It runs the platform's own tools, so no privileges beyond the
+// user's are needed.
 package power
 
 import (

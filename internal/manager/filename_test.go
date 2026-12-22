@@ -1,8 +1,11 @@
 package manager
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -67,6 +70,34 @@ func TestFreeNameSkipsFilesPartsAndQueuedItems(t *testing.T) {
 	}
 	if category("clip.MP4") != "Video" || category("x.unknown") != "" {
 		t.Fatal("category routing broken")
+	}
+}
+
+// A batch of links such as download?id=[1-5000] gives every file one name.
+func TestFreeNameFindsTheEndOfALongRunInFewSteps(t *testing.T) {
+	dir := t.TempDir()
+	number := regexp.MustCompile(`\((\d+)\)`)
+	for _, used := range []int{0, 1, 2, 3, 4, 5, 17, 4999, 5000} { // names taken in a row
+		steps := 0
+		got, err := freeName(dir, "download.bin", func(p string) bool {
+			steps++
+			n := 0
+			if m := number.FindStringSubmatch(filepath.Base(p)); m != nil {
+				n, _ = strconv.Atoi(m[1])
+			}
+			return n < used
+		})
+		want := "download.bin"
+		if used > 0 {
+			want = fmt.Sprintf("download (%d).bin", used)
+		}
+		if err != nil || filepath.Base(got) != want || steps > 30 {
+			t.Errorf("%d taken: got %q in %d steps, %v; want %q", used, got, steps, err, want)
+		}
+	}
+	// The folder itself can belong to another download.
+	if got, err := freeName(dir, "x", func(string) bool { return true }); err == nil {
+		t.Errorf("got %q although every name is taken", got)
 	}
 }
 

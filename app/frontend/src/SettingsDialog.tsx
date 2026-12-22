@@ -1,37 +1,33 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { CircleAlert, Clock, Download, Globe, Link2, Monitor, Moon, Plus, Settings as SettingsIcon, SlidersHorizontal, Sun, Trash2, Wrench, type LucideIcon } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useState, type ReactNode } from "react";
+import { Clock, Download, Globe, Link2, Plus, SlidersHorizontal, Trash2, type LucideIcon } from "lucide-react";
 import BrowserPairings from "./BrowserPairings";
 import SiteSettings, { draftSite, siteSettingsErrors, siteValues, type SiteDraft } from "./SiteSettings";
-import UpdateControls, { type UpdateCheck } from "./UpdateControls";
+import UpdateControls from "./UpdateControls";
 import { Desktop, ProxyMode, Settings, SpeedRule, State, message } from "./api";
 import { parseSpeed, speedText } from "./format";
 import { useI18n } from "./i18n";
-import { Modal, Segmented, Switch } from "./ui";
-import { applyDensity, applyTheme, loadDensity, loadTheme, saveDensity, saveTheme, type Density, type Theme } from "./theme";
+import { applyTheme, loadTheme, writeStorage, type Theme } from "./theme";
+import { Field, Modal, Segmented, Switch } from "./ui";
 
 type Props = {
   state: State;
-  updateCheck: UpdateCheck;
-  onCheckForUpdate: () => void;
   queuingUpdate: boolean;
   onDownloadUpdate: (version: string) => Promise<void>;
   onClose: () => void;
   onSaved: () => void;
-  focusFallback?: () => void;
 };
-type Tab = "general" | "downloads" | "schedule" | "network" | "browser" | "advanced";
+type Tab = "general" | "downloads" | "schedule" | "network" | "browser";
 
-const tabs: { id: Tab; icon: LucideIcon; label: "settings.general" | "settings.downloads" | "settings.schedule" | "settings.network" | "settings.browser" | "settings.advanced" }[] = [
-  { id: "general", icon: SlidersHorizontal, label: "settings.general" },
-  { id: "downloads", icon: Download, label: "settings.downloads" },
-  { id: "schedule", icon: Clock, label: "settings.schedule" },
-  { id: "network", icon: Globe, label: "settings.network" },
-  { id: "browser", icon: Link2, label: "settings.browser" },
-  { id: "advanced", icon: Wrench, label: "settings.advanced" },
+const tabs: { id: Tab; icon: LucideIcon }[] = [
+  { id: "general", icon: SlidersHorizontal },
+  { id: "downloads", icon: Download },
+  { id: "schedule", icon: Clock },
+  { id: "network", icon: Globe },
+  { id: "browser", icon: Link2 },
 ];
 
 /** Row is one setting: a label (and hint) on the left, its control on the right. */
-function Row({ label, hint, inputId, children }: { label: ReactNode; hint?: ReactNode; inputId?: string; children: ReactNode }) {
+function Row({ label, hint, inputId, children }: { label: string; hint?: ReactNode; inputId?: string; children: ReactNode }) {
   return (
     <div className="set-row">
       <div className="set-text">
@@ -43,21 +39,21 @@ function Row({ label, hint, inputId, children }: { label: ReactNode; hint?: Reac
   );
 }
 
-export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, queuingUpdate, onDownloadUpdate, onClose, onSaved, focusFallback }: Props) {
+export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate, onClose, onSaved }: Props) {
   const { t, setLang } = useI18n();
   const [tab, setTab] = useState<Tab>("general");
+  const [stored, setStored] = useState<Settings | null>(null);
   const [s, setS] = useState<Settings | null>(null);
   const [limit, setLimit] = useState("");
   const [uploadLimit, setUploadLimit] = useState<string | null>(null);
-  const [uploadValidation, setUploadValidation] = useState(0);
-  const uploadInput = useRef<HTMLInputElement>(null);
-  const downloadFields = useId();
+  /** invalid is the speed field that stopped the last Save; a number is the index of a rule. */
+  const [invalid, setInvalid] = useState<{ field: "limit" | "upload" | number } | null>(null);
+  const id = useId();
   const [rules, setRules] = useState<{ from: string; to: string; limit: string }[]>([]);
   const [sites, setSites] = useState<SiteDraft[]>([]);
   const [siteValidation, setSiteValidation] = useState(0);
   const [autostart, setAutostart] = useState(state.autostart);
   const [theme, setTheme] = useState<Theme>(loadTheme);
-  const [density, setDensity] = useState<Density>(loadDensity);
   const [whenDone, setWhenDone] = useState("");
   const [initialWhenDone, setInitialWhenDone] = useState("");
   const [error, setError] = useState("");
@@ -66,6 +62,7 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
   useEffect(() => {
     Promise.all([Desktop.Settings(), Desktop.WhenDone()])
       .then(([loaded, action]) => {
+        setStored(loaded);
         setS(loaded);
         setWhenDone(action);
         setInitialWhenDone(action);
@@ -77,8 +74,15 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
   }, []);
 
   useLayoutEffect(() => {
-    if (uploadValidation) uploadInput.current?.focus();
-  }, [uploadValidation]);
+    if (invalid) document.querySelector<HTMLElement>('.settings-pane [aria-invalid="true"]')?.focus();
+  }, [invalid]);
+
+  // The theme and the language preview at once, so closing without Save puts the stored ones back.
+  function close() {
+    applyTheme(loadTheme());
+    if (stored) setLang(stored.desktop.language ?? "");
+    onClose();
+  }
 
   async function save() {
     if (!s || saving) return;
@@ -88,35 +92,36 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
       setTab("network");
       return;
     }
-    let torrentUploadLimit = s.torrentUploadLimit;
-    if (uploadLimit !== null) {
-      try {
-        torrentUploadLimit = parseSpeed(uploadLimit);
-      } catch {
-        torrentUploadLimit = 0;
-      }
-      if (!Number.isSafeInteger(torrentUploadLimit) || torrentUploadLimit <= 0) {
-        setUploadValidation((attempt) => attempt + 1);
-        setTab("downloads");
-        return;
-      }
+    const torrentUploadLimit = uploadLimit === null ? s.torrentUploadLimit : parseSpeed(uploadLimit);
+    if (uploadLimit !== null && !torrentUploadLimit) {
+      setInvalid({ field: "upload" });
+      setTab("downloads");
+      return;
+    }
+    const speedLimit = parseSpeed(limit);
+    const speedRules = rules.map((r) => ({ from: r.from, to: r.to, limit: parseSpeed(r.limit) }));
+    const badRule = speedRules.findIndex((r) => r.limit === null);
+    if (speedLimit === null || badRule >= 0) {
+      setError(t("common.speedError"));
+      setInvalid({ field: badRule < 0 ? "limit" : badRule });
+      setTab(badRule < 0 ? "downloads" : "schedule");
+      return;
     }
     setSaving(true);
     try {
       const next = new Settings({
         ...s,
-        speedLimit: parseSpeed(limit),
-        torrentUploadLimit,
-        schedule: { ...s.schedule, speedRules: rules.map((r) => new SpeedRule({ from: r.from, to: r.to, limit: parseSpeed(r.limit) })) },
+        speedLimit,
+        torrentUploadLimit: torrentUploadLimit!,
+        schedule: { ...s.schedule, speedRules: speedRules.map((r) => new SpeedRule(r as SpeedRule)) },
         sites: siteValues(sites),
       });
       const saved = await Desktop.SaveSettings(next);
+      setStored(saved);
       if (whenDone !== initialWhenDone) await Desktop.SetWhenDone(whenDone);
       if (autostart !== state.autostart) await Desktop.SetAutostart(autostart);
-      saveTheme(theme);
-      applyTheme(theme);
-      saveDensity(density);
-      applyDensity(density);
+      writeStorage("theme", theme);
+      applyTheme(theme); // Escape during the request put the old one back
       setLang(saved.desktop.language ?? "");
       onSaved();
       onClose();
@@ -129,22 +134,15 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
 
   const footer = (
     <>
-      {error && (
-        <p className="form-error grow settings-error" role="alert">
-          <CircleAlert size={14} aria-hidden="true" />
-          <span>{error}</span>
-        </p>
-      )}
-      <button onClick={onClose}>{t("common.cancel")}</button>
-      <button className="primary" disabled={!s || saving} onClick={save}>
-        {t("common.save")}
-      </button>
+      {error && <p className="form-error grow" role="alert">{error}</p>}
+      <button onClick={close}>{t("common.cancel")}</button>
+      <button className="primary" disabled={!s || saving} onClick={save}>{t("common.save")}</button>
     </>
   );
 
   if (!s) {
     return (
-      <Modal icon={SettingsIcon} title={t("settings.title")} size="wide" onClose={onClose} focusFallback={focusFallback} footer={footer}>
+      <Modal title={t("settings.title")} size="wide" onClose={close} footer={footer}>
         <p className="muted">{error ? "" : t("common.loading")}</p>
       </Modal>
     );
@@ -154,27 +152,36 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
   const desk = (patch: Partial<Settings["desktop"]>) => set({ desktop: { ...s.desktop, ...patch } });
   const num = (v: string) => (v === "" ? 0 : parseInt(v, 10));
   const windowed = !!s.schedule.start;
-  const rule = (i: number, patch: Partial<(typeof rules)[number]>) => setRules(rules.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+  const rule = (i: number, patch: Partial<(typeof rules)[number]>) => {
+    setInvalid(null);
+    setRules(rules.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+  };
 
   return (
-    <Modal icon={SettingsIcon} title={t("settings.title")} size="wide" onClose={onClose} focusFallback={focusFallback} footer={footer}>
+    <Modal title={t("settings.title")} size="wide" onClose={close} footer={footer}>
       <div className="settings">
-        <nav className="settings-nav">
+        <nav className="settings-nav" aria-label={t("settings.title")}>
           {tabs.map((x) => (
-            <button key={x.id} className={`nav-item ${tab === x.id ? "on" : ""}`} onClick={() => setTab(x.id)}>
-              <x.icon size={15} />
-              {t(x.label)}
+            <button key={x.id} className="nav-item" aria-current={tab === x.id || undefined} onClick={() => setTab(x.id)}>
+              <x.icon size={16} />
+              {t(`settings.${x.id}`)}
             </button>
           ))}
-          <div className="grow" />
           <span className="settings-version">{t("settings.version", { version: state.version })}</span>
         </nav>
 
-        <div className="settings-pane">
+        <div className="settings-pane" key={tab}>
           {tab === "general" && (
             <>
-              <Row label={t("settings.language")}>
-                <select value={s.desktop.language ?? ""} onChange={(e) => desk({ language: e.target.value })}>
+              <Row inputId={`${id}-language`} label={t("settings.language")}>
+                <select
+                  id={`${id}-language`}
+                  value={s.desktop.language ?? ""}
+                  onChange={(e) => {
+                    desk({ language: e.target.value });
+                    setLang(e.target.value);
+                  }}
+                >
                   <option value="">{t("settings.languageSystem")}</option>
                   <option value="en">English</option>
                   <option value="zh-CN">简体中文</option>
@@ -182,142 +189,128 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
               </Row>
               <Row label={t("settings.theme")}>
                 <Segmented
+                  label={t("settings.theme")}
                   value={theme}
-                  onChange={setTheme}
+                  onChange={(value) => {
+                    setTheme(value);
+                    applyTheme(value);
+                  }}
                   options={[
-                    { value: "system", label: t("settings.themeSystem"), icon: Monitor },
-                    { value: "light", label: t("settings.themeLight"), icon: Sun },
-                    { value: "dark", label: t("settings.themeDark"), icon: Moon },
+                    { value: "system", label: t("settings.themeSystem") },
+                    { value: "light", label: t("settings.themeLight") },
+                    { value: "dark", label: t("settings.themeDark") },
                   ]}
                 />
               </Row>
-              <Row label={t("settings.density")}>
-                <Segmented
-                  value={density}
-                  onChange={setDensity}
-                  options={[
-                    { value: "comfortable", label: t("settings.densityComfortable") },
-                    { value: "compact", label: t("settings.densityCompact") },
-                  ]}
-                />
-              </Row>
-              <div className="set-group">
-                <Switch checked={autostart} onChange={setAutostart} label={t("settings.autostart")} />
-                <Switch checked={s.desktop.notifications} onChange={(v) => desk({ notifications: v })} label={t("settings.notifications")} />
-                <Switch checked={s.desktop.clipboardMonitor} onChange={(v) => desk({ clipboardMonitor: v })} label={t("settings.clipboard")} />
-                <Switch checked={s.desktop.checkUpdates} onChange={(v) => desk({ checkUpdates: v })} label={t("settings.checkUpdates")} />
-              </div>
-              <UpdateControls
-                state={state}
-                check={updateCheck}
-                showTitle
-                queuing={queuingUpdate}
-                onCheck={onCheckForUpdate}
-                onDownload={onDownloadUpdate}
-                onClose={onClose}
-              />
+              <Switch checked={autostart} onChange={setAutostart} label={t("settings.autostart")} />
+              <Switch checked={s.desktop.notifications} onChange={(v) => desk({ notifications: v })} label={t("settings.notifications")} />
+              <Switch checked={s.desktop.clipboardMonitor} onChange={(v) => desk({ clipboardMonitor: v })} label={t("settings.clipboard")} />
+              <Switch checked={s.desktop.checkUpdates} onChange={(v) => desk({ checkUpdates: v })} label={t("settings.checkUpdates")} />
+              <UpdateControls state={state} queuing={queuingUpdate} onDownload={onDownloadUpdate} />
             </>
           )}
 
           {tab === "downloads" && (
             <>
-              <Row label={t("settings.maxConcurrent")}>
-                <input type="number" min={1} max={64} value={s.maxConcurrent} onChange={(e) => set({ maxConcurrent: num(e.target.value) })} />
+              <Row inputId={`${id}-concurrent`} label={t("settings.maxConcurrent")}>
+                <input id={`${id}-concurrent`} type="number" min={1} max={64} value={s.maxConcurrent} onChange={(e) => set({ maxConcurrent: num(e.target.value) })} />
               </Row>
-              <Row inputId={`${downloadFields}-connections`} label={t("settings.connections")} hint={t("settings.httpConnectionsHint")}>
-                <input id={`${downloadFields}-connections`} name="connections" type="number" min={1} max={32} value={s.connections} aria-describedby={`${downloadFields}-connections-hint`} onChange={(e) => set({ connections: num(e.target.value) })} />
+              <Row inputId={`${id}-connections`} label={t("settings.connections")} hint={t("settings.httpConnectionsHint")}>
+                <input id={`${id}-connections`} name="connections" type="number" min={1} max={32} value={s.connections} aria-describedby={`${id}-connections-hint`} onChange={(e) => set({ connections: num(e.target.value) })} />
               </Row>
-              <Row inputId={`${downloadFields}-host-connections`} label={t("settings.hostConnections")} hint={t("settings.httpConnectionsHint")}>
-                <input id={`${downloadFields}-host-connections`} name="hostConnections" type="number" min={1} max={64} value={s.hostConnections} aria-describedby={`${downloadFields}-host-connections-hint`} onChange={(e) => set({ hostConnections: num(e.target.value) })} />
+              <details className="more-settings">
+                <summary>{t("settings.connectionLimits")}</summary>
+                <Row inputId={`${id}-host-connections`} label={t("settings.hostConnections")} hint={t("settings.httpConnectionsHint")}>
+                  <input id={`${id}-host-connections`} name="hostConnections" type="number" min={1} max={64} value={s.hostConnections} aria-describedby={`${id}-host-connections-hint`} onChange={(e) => set({ hostConnections: num(e.target.value) })} />
+                </Row>
+              </details>
+              <Row inputId={`${id}-download`} label={t("settings.speedLimit")}>
+                <input id={`${id}-download`} name="speedLimit" placeholder={t("settings.speedHint")} value={limit} aria-invalid={invalid?.field === "limit"} onChange={(e) => { setLimit(e.target.value); setInvalid(null); }} />
               </Row>
-              <Row inputId={`${downloadFields}-download`} label={t("settings.speedLimit")}>
-                <input id={`${downloadFields}-download`} name="speedLimit" placeholder={t("settings.speedHint")} value={limit} onChange={(e) => setLimit(e.target.value)} />
-              </Row>
-              <Row inputId={`${downloadFields}-upload`} label={t("settings.uploadLimit")} hint={
-                uploadValidation ? <span className="form-error">{t("settings.uploadLimitError")}</span> : t("settings.uploadLimitHint")
+              <Row inputId={`${id}-upload`} label={t("settings.uploadLimit")} hint={
+                invalid?.field === "upload" ? <span className="form-error">{t("settings.uploadLimitError")}</span> : t("settings.uploadLimitHint")
               }>
                 <input
-                  ref={uploadInput} id={`${downloadFields}-upload`} name="torrentUploadLimit" spellCheck={false}
+                  id={`${id}-upload`} name="torrentUploadLimit" spellCheck={false}
                   value={uploadLimit ?? speedText(s.torrentUploadLimit ?? 0)}
-                  aria-describedby={`${downloadFields}-upload-hint`} aria-invalid={uploadValidation > 0}
-                  onChange={(e) => { setUploadLimit(e.target.value); setUploadValidation(0); }}
+                  aria-describedby={`${id}-upload-hint`} aria-invalid={invalid?.field === "upload"}
+                  onChange={(e) => { setUploadLimit(e.target.value); setInvalid(null); }}
                 />
               </Row>
-              <div className="set-group">
-                <Switch checked={s.desktop.askDirectory} onChange={(v) => desk({ askDirectory: v })} label={t("settings.askDirectory")} />
-                <Switch checked={s.desktop.openWhenDone} onChange={(v) => desk({ openWhenDone: v })} label={t("settings.openWhenDone")} />
-              </div>
-              <Row label={t("settings.whenDone")} hint={t("settings.whenDoneHint")}>
-                <select aria-label={t("settings.whenDone")} value={whenDone} onChange={(e) => setWhenDone(e.target.value)}>
+              <Switch checked={s.desktop.askDirectory} onChange={(v) => desk({ askDirectory: v })} label={t("settings.askDirectory")} />
+              <Switch checked={s.desktop.openWhenDone} onChange={(v) => desk({ openWhenDone: v })} label={t("settings.openWhenDone")} />
+              <Row inputId={`${id}-when-done`} label={t("settings.whenDone")} hint={t("settings.whenDoneHint")}>
+                <select id={`${id}-when-done`} aria-describedby={`${id}-when-done-hint`} value={whenDone} onChange={(e) => setWhenDone(e.target.value)}>
                   <option value="">{t("whenDone.nothing")}</option>
                   <option value="sleep">{t("whenDone.sleep")}</option>
                   <option value="shutdown">{t("whenDone.shutdown")}</option>
                 </select>
               </Row>
+              <Field label={t("settings.ffmpeg")} hint={t("settings.ffmpegHint")}>
+                <input className="mono" placeholder="/opt/homebrew/bin/ffmpeg" value={s.desktop.ffmpeg ?? ""} onChange={(e) => desk({ ffmpeg: e.target.value })} spellCheck={false} />
+              </Field>
+              {(s.extraRoots ?? []).length > 0 && (
+                <Field label={t("settings.extraRoots")} plain>
+                  <ul className="paths">
+                    {(s.extraRoots ?? []).map((p) => <li key={p} className="path">{p}</li>)}
+                  </ul>
+                </Field>
+              )}
             </>
           )}
 
           {tab === "schedule" && (
             <>
-              <div className="set-group">
-                <Switch
-                  checked={windowed}
-                  onChange={(v) => set({ schedule: { ...s.schedule, start: v ? "01:00" : "", stop: v ? "07:00" : "" } })}
-                  label={t("settings.window")}
-                  hint={t("settings.windowHint")}
-                />
-                {windowed && (
-                  <div className="time-range">
-                    <input type="time" value={s.schedule.start ?? ""} onChange={(e) => set({ schedule: { ...s.schedule, start: e.target.value } })} />
-                    <span className="muted">{t("settings.and")}</span>
-                    <input type="time" value={s.schedule.stop ?? ""} onChange={(e) => set({ schedule: { ...s.schedule, stop: e.target.value } })} />
-                  </div>
-                )}
-              </div>
+              <Switch
+                checked={windowed}
+                onChange={(v) => set({ schedule: { ...s.schedule, start: v ? "01:00" : "", stop: v ? "07:00" : "" } })}
+                label={t("settings.window")}
+                hint={t("settings.windowHint")}
+              />
+              {windowed && (
+                <div className="rule">
+                  <input type="time" aria-label={t("settings.startTime")} value={s.schedule.start ?? ""} onChange={(e) => set({ schedule: { ...s.schedule, start: e.target.value } })} />
+                  <span className="muted">{t("settings.and")}</span>
+                  <input type="time" aria-label={t("settings.endTime")} value={s.schedule.stop ?? ""} onChange={(e) => set({ schedule: { ...s.schedule, stop: e.target.value } })} />
+                </div>
+              )}
               <div className="section-head">
                 <div>
-                  <span className="set-label">{t("settings.rules")}</span>
-                  <span className="hint">{t("settings.rulesHint")}</span>
+                  <h3 className="set-label">{t("settings.rules")}</h3>
+                  <p className="hint">{rules.length ? t("settings.rulesHint") : t("settings.rulesEmpty")}</p>
                 </div>
                 <button className="small" onClick={() => setRules([...rules, { from: "09:00", to: "18:00", limit: "1M" }])}>
                   <Plus size={14} />
                   {t("settings.addRule")}
                 </button>
               </div>
-              {rules.length === 0 ? (
-                <p className="muted empty-rules">{t("settings.rulesEmpty")}</p>
-              ) : (
-                <div className="rules">
-                  {rules.map((r, i) => (
-                    <div className="rule" key={i}>
-                      <input type="time" value={r.from} onChange={(e) => rule(i, { from: e.target.value })} />
-                      <span className="muted">–</span>
-                      <input type="time" value={r.to} onChange={(e) => rule(i, { to: e.target.value })} />
-                      <input className="grow" placeholder={t("settings.ruleLimit")} value={r.limit} onChange={(e) => rule(i, { limit: e.target.value })} />
-                      <button className="icon ghost" title={t("common.remove")} aria-label={t("common.remove")} onClick={() => setRules(rules.filter((_, j) => j !== i))}>
-                        <Trash2 size={15} />
-                      </button>
-                    </div>
-                  ))}
+              {rules.map((r, i) => (
+                <div className="rule" key={i}>
+                  <input type="time" aria-label={t("settings.startTime")} value={r.from} onChange={(e) => rule(i, { from: e.target.value })} />
+                  <span className="muted">{t("settings.and")}</span>
+                  <input type="time" aria-label={t("settings.endTime")} value={r.to} onChange={(e) => rule(i, { to: e.target.value })} />
+                  <input className="grow" aria-label={t("add.speedLimit")} placeholder={t("settings.ruleLimit")} value={r.limit} aria-invalid={invalid?.field === i} onChange={(e) => rule(i, { limit: e.target.value })} />
+                  <button className="icon ghost" title={t("common.remove")} aria-label={t("common.remove")} onClick={() => { setInvalid(null); setRules(rules.filter((_, j) => j !== i)); }}>
+                    <Trash2 size={16} />
+                  </button>
                 </div>
-              )}
+              ))}
             </>
           )}
 
           {tab === "network" && (
             <>
-              <Row label={t("settings.proxy")}>
-                <select value={s.proxy.mode ?? ProxyMode.ModeSystem} onChange={(e) => set({ proxy: { ...s.proxy, mode: e.target.value as ProxyMode } })}>
+              <Row inputId={`${id}-proxy`} label={t("settings.proxy")}>
+                <select id={`${id}-proxy`} value={s.proxy.mode ?? ProxyMode.ModeSystem} onChange={(e) => set({ proxy: { ...s.proxy, mode: e.target.value as ProxyMode } })}>
                   <option value={ProxyMode.ModeSystem}>{t("settings.proxySystem")}</option>
                   <option value={ProxyMode.ModeNone}>{t("settings.proxyNone")}</option>
                   <option value={ProxyMode.ModeManual}>{t("settings.proxyManual")}</option>
                 </select>
               </Row>
               {s.proxy.mode === ProxyMode.ModeManual && (
-                <label className="field">
-                  <span className="field-label">{t("settings.proxyURL")}</span>
+                <Field label={t("settings.proxyURL")}>
                   <input className="mono" placeholder="http://host:3128 · socks5://user:pass@host:1080" value={s.proxy.url ?? ""} onChange={(e) => set({ proxy: { ...s.proxy, url: e.target.value } })} spellCheck={false} />
-                </label>
+                </Field>
               )}
               <SiteSettings sites={sites} onChange={setSites} focusInvalid={siteValidation}
                 errors={siteValidation ? siteSettingsErrors(sites, t) : new Map()} />
@@ -326,37 +319,13 @@ export default function SettingsDialog({ state, updateCheck, onCheckForUpdate, q
 
           {tab === "browser" && (
             <>
-              <div className="set-group">
-                <Switch
-                  checked={s.extensions.autoConnect}
-                  onChange={(v) => set({ extensions: { ...s.extensions, autoConnect: v } })}
-                  label={t("settings.extensionAutoConnect")}
-                  hint={t("settings.extensionAutoConnectHint")}
-                />
-              </div>
+              <Switch
+                checked={s.extensions.autoConnect}
+                onChange={(v) => set({ extensions: { ...s.extensions, autoConnect: v } })}
+                label={t("settings.extensionAutoConnect")}
+                hint={t("settings.extensionAutoConnectHint")}
+              />
               <BrowserPairings />
-            </>
-          )}
-
-          {tab === "advanced" && (
-            <>
-              <label className="field">
-                <span className="field-label">{t("settings.ffmpeg")}</span>
-                <input className="mono" placeholder="/opt/homebrew/bin/ffmpeg" value={s.desktop.ffmpeg ?? ""} onChange={(e) => desk({ ffmpeg: e.target.value })} spellCheck={false} />
-                <span className="hint">{t("settings.ffmpegHint")}</span>
-              </label>
-              {(s.extraRoots ?? []).length > 0 && (
-                <div className="field">
-                  <span className="field-label">{t("settings.extraRoots")}</span>
-                  <ul className="paths">
-                    {(s.extraRoots ?? []).map((p) => (
-                      <li key={p} className="mono">
-                        {p}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
             </>
           )}
         </div>

@@ -91,10 +91,18 @@ func TestMagnetResumesVerifiedPiecesAfterPauseAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stats := seeder.Stats()
-	before := stats.BytesWrittenData.Int64()
 	limit.SetLimit(rate.Inf)
 	trackerOnline.Store(false)
+	// Blocks that waited for the limiter still count while the seeder drops
+	// the closed connection.
+	stats := seeder.Stats()
+	for ; stats.ActivePeers > 0; stats = seeder.Stats() {
+		if ctx.Err() != nil {
+			t.Fatal("the seeder kept its connection to the closed service")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	before := stats.BytesWrittenData.Int64()
 	restarted := startHandoffService(t, cfg)
 	c = magnetClient(t, restarted, cfg.TokenPath)
 	paused := waitForMagnetState(t, ctx, list, queued.ID, func(item download.Item) bool {

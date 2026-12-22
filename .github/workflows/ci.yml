@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, codex/spec-1-integration]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -103,6 +103,13 @@ jobs:
       - name: build frontend
         working-directory: app/frontend
         run: npm ci && npm run build
+
+      # The runner image includes Chrome.
+      - name: test the extension and the interface
+        if: runner.os == 'macOS'
+        run: |
+          node --test ../tests/extension/*.test.mjs
+          cd frontend && NIMGET_TEST_BROWSER=chrome npm test
 
       - name: bindings are up to date
         if: runner.os == 'macOS'

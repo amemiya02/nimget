@@ -56,6 +56,7 @@ export enum Failure {
     FailureDiskSpace = "disk-space",
     FailureFilesystemPermission = "filesystem-permission",
     FailureNetwork = "network",
+    FailureWebPage = "web-page",
     FailureUnsupportedMedia = "unsupported-media",
     FailureMagnetMetadataStalled = "magnet-metadata-stalled",
     FailureMagnetPeersStalled = "magnet-peers-stalled",
@@ -74,6 +75,12 @@ export class Item {
     "total": number;
     "error"?: string;
     "failure"?: Failure;
+
+    /**
+     * RetryAt is when a queued download that lost its connection starts again.
+     * It is not stored; after a restart the download starts at once.
+     */
+    "retryAt"?: string;
     "recovery"?: Recovery;
     "priority": number;
     "sourceKind"?: SourceKind;

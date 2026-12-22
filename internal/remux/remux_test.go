@@ -39,7 +39,7 @@ func fakeFFmpeg(t *testing.T, fail bool) string {
 func TestToMP4(t *testing.T) {
 	dir := t.TempDir()
 	in := filepath.Join(dir, "clip.ts")
-	if err := os.WriteFile(in, []byte("stream"), 0o600); err != nil {
+	if err := os.WriteFile(in, []byte("stream"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out, err := ToMP4(context.Background(), fakeFFmpeg(t, false), in)
@@ -48,6 +48,9 @@ func TestToMP4(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(out); string(data) != "stream" || out != filepath.Join(dir, "clip.mp4") {
 		t.Fatalf("out %q = %q", out, data)
+	}
+	if fi, err := os.Stat(out); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("the MP4 does not have the permissions of its source: %v, %v", fi.Mode(), err)
 	}
 	if _, err := ToMP4(context.Background(), fakeFFmpeg(t, false), in); err == nil {
 		t.Fatal("existing MP4 overwritten")

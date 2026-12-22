@@ -113,6 +113,45 @@ func TestHLSPlaylistIsDownloadedAsOneStream(t *testing.T) {
 	}
 }
 
+// The size of a stream is unknown until a few segments have arrived, so only
+// the saved segments tell that a login page is not the same source.
+func TestHLSKeepsSavedSegmentsFromALoginPage(t *testing.T) {
+	srv, server := newHLSServer(t, 6)
+	srv.failFrom.Store(1)
+	dest := filepath.Join(t.TempDir(), "video.ts")
+	cfg := testConfig()
+	cfg.Connections, cfg.MaxAttempts = 1, 1
+	runner, err := NewRunner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last Progress
+	spec := download.Spec{URL: server.URL + "/play", Destination: dest, ResumeKey: "task"}
+	if err := runner.Download(t.Context(), spec, func(p Progress) { last = p }); err == nil || last.Completed == 0 || last.Total != -1 {
+		t.Fatalf("first run: %v, %+v; want one saved segment of an unknown total", err, last)
+	}
+
+	login := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { serveLoginPage(w) }))
+	defer login.Close()
+	spec.KnownSize = last.Total
+	for _, url := range []string{login.URL, login.URL + "/index.m3u8"} {
+		spec.URL = url
+		if err := runner.Download(t.Context(), spec, nil); !errors.Is(err, download.ErrWebPage) {
+			t.Fatalf("resume into a login page = %v; want ErrWebPage", err)
+		}
+	}
+
+	srv.failFrom.Store(-1)
+	before := srv.segHits.Load()
+	spec.URL = server.URL + "/play"
+	if err := runner.Download(t.Context(), spec, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dest); !bytes.Equal(got, bytes.Join(srv.segments, nil)) || srv.segHits.Load()-before != 5 {
+		t.Fatalf("resumed %d bytes with %d requests; want the 5 missing segments", len(got), srv.segHits.Load()-before)
+	}
+}
+
 // A failed stream keeps its finished segments; the retry fetches only the
 // rest, and Discard removes the partial state.
 func TestHLSResumesAndDiscards(t *testing.T) {
@@ -236,4 +275,31 @@ func TestRenewOrdinarySourceAsHLSRequiresExplicitRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireFile(t, dest, bytes.Join(fixture.segments, nil))
+}
+
+// On the command line too, a login page must not end up as the finished stream
+// when a part of it is already saved.
+func TestLoginPageDoesNotReplaceAPartlySavedStream(t *testing.T) {
+	stream, server := newHLSServer(t, 4)
+	var portal atomic.Bool
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if portal.Load() {
+			serveLoginPage(w)
+			return
+		}
+		http.Redirect(w, r, server.URL+"/v/index.m3u8", http.StatusFound)
+	}))
+	defer front.Close()
+	dest := filepath.Join(t.TempDir(), "out.ts")
+	cfg := testConfig()
+	cfg.MaxAttempts = 1
+	stream.failFrom.Store(2)
+	if err := run(t, cfg, front.URL+"/play", dest); err == nil {
+		t.Fatal("first run succeeded without all segments")
+	}
+	portal.Store(true)
+	err := run(t, cfg, front.URL+"/play", dest)
+	if _, statErr := os.Stat(dest); !errors.Is(err, download.ErrWebPage) || !os.IsNotExist(statErr) {
+		t.Fatalf("error %v, destination %v; want ErrWebPage and no file", err, statErr)
+	}
 }

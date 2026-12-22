@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -273,6 +276,143 @@ func TestServiceResumesAfterKill(t *testing.T) {
 	for _, suffix := range []string{".part", ".part.meta", ".lock"} {
 		if _, err := os.Stat(dest + suffix); err == nil {
 			t.Errorf("temporary file %s remains", dest+suffix)
+		}
+	}
+}
+
+// Another file behind the URL must not replace the saved bytes, and following
+// the advice in the error must be enough to go on.
+func TestDownloadExplainsHowToStartOver(t *testing.T) {
+	old, replaced := bytes.Repeat([]byte("old "), 1<<20), []byte("another file")
+	var other atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if other.Load() {
+			_, _ = w.Write(replaced)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		http.ServeContent(&cutWriter{ResponseWriter: w, left: 1 << 20}, r, "", time.Time{}, bytes.NewReader(old))
+	}))
+	defer server.Close()
+	dest := filepath.Join(t.TempDir(), "file.bin")
+	run := func() error {
+		cmd := newDownloadCommand()
+		cmd.SetArgs([]string{server.URL, dest, "--attempts", "1", "--connections", "1", "--proxy", "none"})
+		cmd.SetErr(io.Discard)
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
+		return cmd.ExecuteContext(t.Context())
+	}
+	if err := run(); err == nil {
+		t.Fatal("a cut transfer was reported as complete")
+	}
+	other.Store(true)
+	err := run()
+	if err == nil || !strings.Contains(err.Error(), "delete "+dest+".part and "+dest+".part.meta") {
+		t.Fatalf("error %v does not say how to start over", err)
+	}
+	for _, suffix := range []string{".part", ".part.meta"} {
+		if err := os.Remove(dest + suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, replaced) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// cutWriter drops the connection after a number of bytes.
+type cutWriter struct {
+	http.ResponseWriter
+	left int
+}
+
+func (w *cutWriter) Write(p []byte) (int, error) {
+	if w.left < len(p) {
+		_, _ = w.ResponseWriter.Write(p[:w.left])
+		_ = http.NewResponseController(w.ResponseWriter).Flush()
+		panic(http.ErrAbortHandler)
+	}
+	w.left -= len(p)
+	return w.ResponseWriter.Write(p)
+}
+
+func TestIDCommandsHandleEveryDownloadAndExplainFailures(t *testing.T) {
+	dir := t.TempDir()
+	p := startServiceProcess(t, dir, dir)
+	cfg, err := p.client.Settings(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A closed queue window keeps the downloads queued.
+	now := time.Now()
+	cfg.Schedule = settings.Schedule{Start: now.Add(time.Hour).Format("15:04"), Stop: now.Add(2 * time.Hour).Format("15:04")}
+	if _, err := p.client.PutSettings(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, name := range []string{"a.bin", "b.bin"} {
+		item, err := p.client.Add(t.Context(), download.Request{URL: "http://127.0.0.1:9/" + name, Destination: filepath.Join(dir, name)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, item.ID)
+	}
+	run := func(address string, args ...string) (string, error) {
+		out, err := nimget(append([]string{"--address", address, "--token-file", filepath.Join(dir, "token")}, args...)...).CombinedOutput()
+		return string(out), err
+	}
+
+	out, err := run(p.address, "pause", ids[0], "missing", ids[1])
+	if err == nil || !strings.HasPrefix(out, "missing: Download not found") {
+		t.Errorf("pause = %q, %v; want the one failure explained", out, err)
+	}
+	items, err := p.client.List(t.Context())
+	if err != nil || len(items) != 2 || items[0].Status != download.StatusPaused || items[1].Status != download.StatusPaused {
+		t.Errorf("after pause: %+v, %v; want both paused", items, err)
+	}
+	if out, err := run(p.address, "restart", ids[0]); err == nil || !strings.Contains(out, "does not require a restart") {
+		t.Errorf("restart = %q, %v", out, err)
+	}
+	if out, err := run(p.address, "delete", ids[0], ids[1]); err != nil {
+		t.Errorf("delete = %q, %v", out, err)
+	}
+	if out, err := run(p.address, "list"); err != nil || strings.TrimSpace(out) != "[]" {
+		t.Errorf("list through a pipe = %q, %v; want JSON", out, err)
+	}
+	closed := httptest.NewServer(nil)
+	closed.Close()
+	if out, err := run(closed.URL, "list"); err == nil || !strings.Contains(out, "start it with 'nimget service'") {
+		t.Errorf("list without a service = %q, %v", out, err)
+	}
+}
+
+func TestWriteTable(t *testing.T) {
+	retryAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local)
+	var out strings.Builder
+	err := writeTable(&out, []download.Item{
+		{ID: "one", Status: download.StatusRunning, Completed: 999, Total: 1000, Destination: "/downloads/a.iso"},
+		{ID: "two", Status: download.StatusQueued, Total: -1, RetryAt: retryAt, Destination: "/downloads/b.iso", Error: "bad\x1b[31m\nanswer"},
+		{ID: "three", Status: download.StatusQueued, SourceKind: download.SourceMagnet, Phase: download.PhaseProxyBlocked},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	want := [][]string{
+		{"ID", "STATUS", "DONE", "SIZE", "NAME", "ERROR"},
+		{"one", "running", "99%", "1000 B", "a.iso"},
+		{"two", "queued until 03:04:05", "0 B", "?", "b.iso", "bad [31m answer"},
+		{"three", "queued (" + string(download.PhaseProxyBlocked) + ")", "0 B", "?", "?"},
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines:\n%s", len(lines), out.String())
+	}
+	for i, cells := range want {
+		if got := regexp.MustCompile(` {2,}`).Split(strings.TrimSpace(lines[i]), -1); !slices.Equal(got, cells) {
+			t.Errorf("line %d = %q; want %q", i, got, cells)
 		}
 	}
 }

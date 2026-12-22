@@ -1,35 +1,24 @@
 import { useCallback, useEffect, useState } from "react";
 import { Desktop, Item, Status, type MissingDownloadFile } from "./api";
+import { useI18n } from "./i18n";
 
 const checkIntervalMs = 5000;
 
 type MissingMap = Partial<Record<string, MissingDownloadFile>>;
 
-function sameMissingMap(a: MissingMap, b: MissingMap): boolean {
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    const va = a[key];
-    const vb = b[key];
-    if (!va || !vb || va.destination !== vb.destination || va.folderMissing !== vb.folderMissing) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function useDownloadFiles(rows: Item[], details?: Item) {
+/** useDownloadFiles polls which completed downloads lost their file, and returns the warning for one. */
+export function useDownloadFiles(items: Item[]) {
+  const { t } = useI18n();
   const [missing, setMissing] = useState<MissingMap>({});
-  const ids = rows.filter((item) => item.status === Status.StatusCompleted).map((item) => item.id);
-  if (details?.status === Status.StatusCompleted && !ids.includes(details.id)) ids.push(details.id);
   // Progress events can replace the queue without changing which files to check.
-  const scope = JSON.stringify(ids);
+  const scope = JSON.stringify(items.filter((item) => item.status === Status.StatusCompleted).map((item) => item.id));
 
   useEffect(() => {
     const taskIDs: string[] = JSON.parse(scope);
+    // The same answer keeps its identity, so that the rows do not render again.
+    const update = (next: MissingMap) => setMissing((prev) => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
     if (!taskIDs.length) {
-      setMissing((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      update({});
       return;
     }
     let disposed = false;
@@ -40,9 +29,7 @@ export function useDownloadFiles(rows: Item[], details?: Item) {
       request = Desktop.MissingDownloadFiles(taskIDs);
       try {
         const result = await request;
-        if (!disposed) {
-          setMissing((prev) => (sameMissingMap(prev, result) ? prev : result));
-        }
+        if (!disposed) update(result);
       } catch {
         // Keep the last result if the check fails and try again on the next refresh.
       } finally {
@@ -65,6 +52,7 @@ export function useDownloadFiles(rows: Item[], details?: Item) {
 
   return useCallback((item: Item) => {
     const file = missing[item.id];
-    if (item.status === Status.StatusCompleted && file?.destination === item.destination) return file;
-  }, [missing]);
+    if (!file || item.status !== Status.StatusCompleted || file.destination !== item.destination) return;
+    return { folderMissing: file.folderMissing, text: t(file.folderMissing ? "row.folderMissing" : "row.fileMissing") };
+  }, [missing, t]);
 }

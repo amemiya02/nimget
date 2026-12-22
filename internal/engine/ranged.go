@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,11 +42,55 @@ type rangedRun struct {
 	// noIfRange is set when the server answers a Last-Modified If-Range with
 	// a full body; ranges are then validated by Content-Range alone.
 	noIfRange atomic.Bool
-	// alive counts workers still running.
+	// alive counts connections that have not exhausted their attempts.
 	alive atomic.Int32
+	quiet quietTime
+	// saved is how many bytes the last checkpoint left to download, or -1.
+	saved int64
 	// began and baseBytes give the run's average per-connection speed.
 	began     time.Time
 	baseBytes int64
+}
+
+// quietTime is what the server asked for with its last Retry-After header.
+type quietTime struct {
+	sync.Mutex
+	since, until time.Time
+	completed    int64 // bytes of the download by then
+	rounds       int   // of waiting without a byte
+}
+
+// refused records an answer with Retry-After. It reports whether the server
+// has sent nothing but such answers for as many rounds as a connection tries.
+func (r *rangedRun) refused(wait time.Duration) bool {
+	q := &r.quiet
+	q.Lock()
+	defer q.Unlock()
+	now, completed := time.Now(), r.job.progress.completed.Load()
+	if completed > q.completed {
+		q.rounds = 0
+	}
+	if q.rounds == 0 || now.After(q.until) {
+		q.rounds++
+	}
+	q.since, q.until, q.completed = now, now.Add(wait), completed
+	return q.rounds >= r.job.engine.cfg.MaxAttempts
+}
+
+// keepQuiet holds a connection back for as long as the server asked, unless
+// the server has sent it data since.
+func (r *rangedRun) keepQuiet(ctx context.Context, served time.Time) error {
+	for {
+		r.quiet.Lock()
+		since, wait := r.quiet.since, time.Until(r.quiet.until)
+		r.quiet.Unlock()
+		if wait <= 0 || served.After(since) {
+			return nil
+		}
+		if err := transfer.Sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
 }
 
 func (j *job) ranged(ctx context.Context, info probeInfo) (*os.File, error) {
@@ -72,7 +115,7 @@ func (j *job) ranged(ctx context.Context, info probeInfo) (*os.File, error) {
 	r := &rangedRun{
 		job: j, info: info, want: want, file: f,
 		sched: newScheduler(remaining, e.cfg.MinSplitSize, j.connections),
-		began: time.Now(), baseBytes: j.progress.completed.Load(),
+		began: time.Now(), baseBytes: j.progress.completed.Load(), saved: -1,
 	}
 	workCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -106,23 +149,19 @@ func (j *job) ranged(ctx context.Context, info probeInfo) (*os.File, error) {
 	close(stop)
 	background.Wait()
 
+	// The connection that finds no work left cancels workCtx without a cause.
 	cause := context.Cause(workCtx)
-	left := r.sched.remaining()
+	if errors.Is(cause, context.Canceled) {
+		cause = ctx.Err()
+	}
+	if left := totalSize(r.sched.remaining()); cause == nil && left > 0 {
+		cause = fmt.Errorf("download stopped with %d bytes left", left)
+	}
 	// Persist a final resume checkpoint when interrupted or failed; on a clean
 	// completion commit() immediately removes .part.meta, so a single data sync
 	// suffices before placement.
-	if (cause != nil && !errors.Is(cause, context.Canceled)) || ctx.Err() != nil || len(left) > 0 {
-		cpErr := r.checkpoint()
-		if cause != nil && !errors.Is(cause, context.Canceled) {
-			return nil, errors.Join(cause, cpErr)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, errors.Join(err, cpErr)
-		}
-		if cpErr != nil {
-			return nil, cpErr
-		}
-		return nil, fmt.Errorf("download stopped with %d bytes left", totalSize(left))
+	if cause != nil {
+		return nil, errors.Join(cause, r.checkpoint())
 	}
 	if err := f.Sync(); err != nil {
 		return nil, fmt.Errorf("sync partial file: %w", err)
@@ -148,7 +187,8 @@ func (j *job) openPart(ctx context.Context, source probeInfo, want *checkpoint) 
 			if legacy && !validateSource && cp.Identity == j.url {
 				expected.Identity = j.url
 			}
-			same := cp.resumable(expected) && (!validateSource || (cp.ETag != "" && cp.SourceScope != ""))
+			// Validators prove that nothing changed at the same URL.
+			same := cp.resumable(expected) && (!validateSource || cp.SourceScope != "")
 			// The same ETag on a different URI also needs byte comparison.
 			compareNewSource := cp.ETag != "" && cp.SourceScope != "" && cp.SourceScope != want.SourceScope &&
 				(validateSource || j.engine.cfg.ResumeKey != "")
@@ -159,7 +199,7 @@ func (j *job) openPart(ctx context.Context, source probeInfo, want *checkpoint) 
 				if verifyErr == nil {
 					return f, cp.Remaining, nil
 				}
-				if legacy || validateSource || !errors.Is(verifyErr, ErrSourceChanged) {
+				if legacy || !errors.Is(verifyErr, ErrSourceChanged) {
 					return nil, nil, errors.Join(verifyErr, f.Close())
 				}
 			}
@@ -173,11 +213,7 @@ func (j *job) openPart(ctx context.Context, source probeInfo, want *checkpoint) 
 	} else if !os.IsNotExist(err) {
 		return nil, nil, fmt.Errorf("open partial file: %w", err)
 	}
-	if validateSource {
-		if err := partialfile.RequireAbsent(j.part, j.meta); err != nil {
-			return nil, nil, err
-		}
-	} else if err := j.discard(); err != nil {
+	if err := j.startOver(); err != nil {
 		return nil, nil, err
 	}
 	if err := j.checkFreeSpace(want.Size); err != nil {
@@ -227,7 +263,7 @@ func (r *rangedRun) verifyPartial(ctx context.Context, cp checkpoint, want *chec
 // verifySaved compares the complement of the missing ranges without writing
 // the file, updating progress, or changing the old checkpoint on interruption.
 func (r *rangedRun) verifySaved(ctx context.Context, cp checkpoint) error {
-	sort.Slice(cp.Remaining, func(i, j int) bool { return cp.Remaining[i].Start < cp.Remaining[j].Start })
+	sortIntervals(cp.Remaining)
 	bufPtr, savedPtr := transfer.GetBuffer(), transfer.GetBuffer()
 	defer transfer.PutBuffer(bufPtr)
 	defer transfer.PutBuffer(savedPtr)
@@ -258,10 +294,18 @@ func (r *rangedRun) checkpoint() error {
 	}
 	state := r.want
 	state.Remaining = r.sched.remaining()
+	left := totalSize(state.Remaining)
+	if left == r.saved {
+		return nil // no byte arrived since the last checkpoint
+	}
 	if err := r.file.Sync(); err != nil {
 		return fmt.Errorf("checkpoint file sync: %w", err)
 	}
-	return writeCheckpoint(r.job.meta, state)
+	if err := writeCheckpoint(r.job.meta, state); err != nil {
+		return err
+	}
+	r.saved = left
+	return nil
 }
 
 func (r *rangedRun) every(stop <-chan struct{}, interval time.Duration, fn func()) {
@@ -321,32 +365,41 @@ func (r *rangedRun) replaceSlow() {
 	}
 }
 
-func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
+// worker downloads ranges until every byte is written, stop is called, or its
+// attempts run out while other connections are still alive.
+func (r *rangedRun) worker(ctx context.Context, stop context.CancelCauseFunc) {
 	e := r.job.engine
-	retired := false
-	retire := func() int32 {
-		if retired {
-			return r.alive.Load()
-		}
-		retired = true
-		return r.alive.Add(-1)
-	}
-	defer func() {
-		if !retired {
-			r.alive.Add(-1)
-		}
-	}()
 	bufPtr := transfer.GetBuffer()
 	defer transfer.PutBuffer(bufPtr)
 	buf := *bufPtr
 	failures := 0
+	var served time.Time // when this connection last received data
 	for ctx.Err() == nil {
-		seg := r.sched.next()
-		if seg == nil {
+		// Idle connections take over a failed range at once, but not one after
+		// another when the server asked for quiet.
+		if err := r.keepQuiet(ctx, served); err != nil {
 			return
 		}
+		seg := r.sched.next()
+		if seg == nil {
+			if !r.sched.wait() {
+				stop(nil) // wakes connections still waiting to retry
+				return
+			}
+			continue
+		}
 		progressed, err := r.fetch(ctx, seg, buf, nil)
-		r.sched.release(seg)
+		var aerr *transfer.AttemptError
+		exhausted := false
+		if errors.As(err, &aerr) {
+			wait := transfer.ParseRetryAfter(aerr.RetryAfter, time.Now())
+			exhausted = wait > 0 && r.refused(min(wait, transfer.MaxRetryAfter))
+		}
+		if progressed {
+			served = time.Now()
+		}
+		r.sched.release(seg)                                  // also wakes the idle connections, before any return
+		exhausted = exhausted && len(r.sched.segments()) == 0 // the server may still serve the others
 		if err == nil {
 			failures = 0
 			continue
@@ -357,9 +410,8 @@ func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 		if errors.Is(err, errSlow) {
 			continue
 		}
-		var aerr *transfer.AttemptError
-		if !errors.As(err, &aerr) || !aerr.Retryable {
-			fail(err)
+		if aerr == nil || !aerr.Retryable || exhausted {
+			stop(err)
 			return
 		}
 		if progressed {
@@ -367,13 +419,10 @@ func (r *rangedRun) worker(ctx context.Context, fail context.CancelCauseFunc) {
 		}
 		failures++
 		if failures >= e.cfg.MaxAttempts {
-			// Atomically decrement alive BEFORE deciding whether to retire:
-			// prevents two simultaneous retiring workers from both seeing >1
-			// and swallowing the underlying error.
-			if retire() > 0 {
-				return
+			// The others take over the released range; the last one fails.
+			if r.alive.Add(-1) == 0 {
+				stop(err)
 			}
-			fail(err)
 			return
 		}
 		if err := transfer.SleepBeforeRetry(ctx, failures-1, aerr.RetryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
@@ -426,7 +475,12 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 	if ifRange != "" {
 		req.Header.Set("If-Range", ifRange)
 	}
-	resp, err := r.job.segments.Do(req)
+	client := r.job.segments
+	if r.info.size < 2*e.cfg.MinSplitSize {
+		// Too small to split: one connection does, and the probe left one open.
+		client = e.cfg.ProbeClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if strings.Contains(err.Error(), "no application protocol") {
 			return false, transfer.Fatal(errNeedsHTTP2)
@@ -438,25 +492,15 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		return false, aerr
 	}
 
-	hasLimiters := len(e.cfg.Limiters) > 0
-	limitedNow := hasLimiters && e.limited()
-	var sinceCheck int64
-	bufLen := int64(len(buf))
+	body := limitedBody{engine: e, ctx: reqCtx, body: resp.Body, stall: stall}
 	sawEOF := false
 	for {
-		if hasLimiters && !limitedNow && sinceCheck >= bufLen {
-			limitedNow = e.limited()
-			sinceCheck = 0
-		}
-		limit := bufLen
-		if limitedNow {
-			limit = e.limit(limit)
-		}
-		cursor, n := seg.window(limit)
+		cursor, n := seg.window(int64(len(buf)))
 		if n <= 0 {
 			if !sawEOF && cursor >= end {
 				// Trigger Go's net/http body EOF accounting so keep-alive
 				// connections return to the pool instead of closing.
+				stall.Resume()
 				var drain [1]byte
 				_, _ = resp.Body.Read(drain[:])
 			}
@@ -465,17 +509,8 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 		// Write whatever each read returns: progress and checkpoints then move
 		// with the data even on a slow connection, and a write never exceeds
 		// the buffer, which keeps steals from cutting through it.
-		m, readErr := resp.Body.Read(buf[:n])
+		m, readErr := body.Read(buf[:n])
 		if m > 0 {
-			stall.Pause() // neither a rate limit nor a slow disk is a stall
-			if limitedNow {
-				if err := e.wait(ctx, m); err != nil {
-					return progressed, interrupted(err)
-				}
-				limitedNow = e.limited()
-			} else if hasLimiters {
-				sinceCheck += int64(m)
-			}
 			if saved == nil {
 				if _, err := r.file.WriteAt(buf[:m], cursor); err != nil {
 					return progressed, transfer.Fatal(fmt.Errorf("write partial file: %w", err))
@@ -488,7 +523,6 @@ func (r *rangedRun) fetch(ctx context.Context, seg *segment, buf, saved []byte) 
 					return progressed, transfer.Fatal(ErrSourceChanged)
 				}
 			}
-			stall.Resume()
 			seg.advance(int64(m))
 			seg.bytes.Add(int64(m))
 			if saved == nil {

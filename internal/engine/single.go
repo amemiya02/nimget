@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/logging"
 	"github.com/amemiya02/nimget/internal/transfer"
 )
@@ -91,7 +92,7 @@ func interruptedStream(ctx, reqCtx context.Context, err error) *transfer.Attempt
 // partial file and optional inline checksum digest.
 func (j *job) single(ctx context.Context, info probeInfo, stream *singleStream) (*os.File, []byte, error) {
 	e := j.engine
-	if err := j.discard(); err != nil {
+	if err := j.startOver(); err != nil {
 		return nil, nil, err
 	}
 	if info.size > 0 {
@@ -192,43 +193,32 @@ func (j *job) singleOnce(ctx context.Context, info probeInfo, f *os.File, stream
 		return nil, transfer.Fatal(ErrSourceChanged)
 	}
 	total := resp.ContentLength
+	if info.size > 0 {
+		// This may be a later response than the one the probe accepted.
+		if total >= 0 && total != info.size {
+			return nil, transfer.Fatal(ErrSourceChanged)
+		}
+		total = info.size
+	}
 	j.progress.total.Store(total)
 
 	bufPtr := transfer.GetBuffer()
 	defer transfer.PutBuffer(bufPtr)
 	buf := *bufPtr
-	hasLimiters := len(e.cfg.Limiters) > 0
-	limitedNow := hasLimiters && e.limited()
-	var sinceCheck int64
+	body := limitedBody{engine: e, ctx: response.ctx, body: resp.Body, stall: response.stall}
 	var written int64
 	for {
-		if hasLimiters && !limitedNow && sinceCheck >= bufferSize {
-			limitedNow = e.limited()
-			sinceCheck = 0
-		}
-		limit := int64(bufferSize)
-		if limitedNow {
-			limit = e.limit(limit)
-		}
-		n, readErr := resp.Body.Read(buf[:limit])
+		n, readErr := body.Read(buf)
 		if n > 0 {
-			response.stall.Pause()
-			if limitedNow {
-				if err := e.wait(ctx, n); err != nil {
-					return nil, interruptedStream(ctx, response.ctx, err)
-				}
-				limitedNow = e.limited()
-			} else if hasLimiters {
-				sinceCheck += int64(n)
-			}
 			if h != nil {
 				_, _ = h.Write(buf[:n])
 			}
 			if _, err := f.Write(buf[:n]); err != nil {
 				return nil, transfer.Fatal(fmt.Errorf("write partial file: %w", err))
 			}
-			response.stall.Resume()
-			written += int64(n)
+			if written += int64(n); total >= 0 && written > total {
+				return nil, transfer.Fatal(download.ErrRestartRequired) // it did not name its size, which is another one
+			}
 			j.progress.completed.Store(written)
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -239,7 +229,7 @@ func (j *job) singleOnce(ctx context.Context, info probeInfo, f *os.File, stream
 		}
 	}
 	if total >= 0 && written != total {
-		return nil, transfer.Retryable(fmt.Errorf("short response: got %d bytes, want %d", written, total))
+		return nil, transfer.Retryable(fmt.Errorf("short response: got %d bytes, want %d: %w", written, total, io.ErrUnexpectedEOF))
 	}
 	j.progress.total.Store(written)
 	if err := syncFile(f); err != nil {

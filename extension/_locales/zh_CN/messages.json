@@ -15,13 +15,10 @@
     "message": "等待批准"
   },
   "pendingDetail": {
-    "message": "在 NimGet 中打开“设置 → 浏览器扩展”。核对请求编号，然后输入批准码。"
+    "message": "在 NimGet 中打开“设置 → 浏览器”。核对请求编号，然后输入批准码。"
   },
   "connected": {
     "message": "已连接"
-  },
-  "connectedDetail": {
-    "message": "可在 NimGet 的“浏览器扩展”设置中管理此连接。"
   },
   "denied": {
     "message": "配对已拒绝"
@@ -131,8 +128,8 @@
   "handoffForgotten": {
     "message": "已忽略此次传送。请查看 NimGet 队列，确认应用是否已接受该任务。"
   },
-  "captureSettingsTitle": {
-    "message": "自动接管"
+  "captureExclusions": {
+    "message": "排除项"
   },
   "captureEnabled": {
     "message": "用 NimGet 接管浏览器下载"
@@ -153,7 +150,7 @@
     "message": "输入 .zip、.iso 或 .tar.gz 等扩展名，用逗号或换行分隔。"
   },
   "captureSave": {
-    "message": "保存接管设置"
+    "message": "保存排除项"
   },
   "captureInvalidSites": {
     "message": "只输入主机名，无需协议、端口或路径。"
@@ -162,10 +159,13 @@
     "message": "输入 .zip 或 .tar.gz 等文件扩展名。"
   },
   "captureSettingsSaved": {
-    "message": "已保存接管设置。"
+    "message": "已保存排除项。"
   },
   "captureSettingsFailed": {
     "message": "浏览器无法保存接管设置。"
+  },
+  "captureSettingsUnreadable": {
+    "message": "浏览器无法读取接管设置。"
   },
   "captureUnsupported": {
     "message": "NimGet 无法下载此链接，下载已交给浏览器。"

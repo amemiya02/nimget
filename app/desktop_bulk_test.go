@@ -32,12 +32,12 @@ func TestDesktopBulkActionReportsMixedResultsAndKeepsSuccessfulChanges(t *testin
 		[]string{"expected a paused download", "", ""})
 	assertBulkResults(t, d, download.TaskActionRetry,
 		[]string{"recover", "failed", "done"},
-		[]string{"restart from the beginning", "", "expected a failed download"})
+		[]string{"", "", "expected a failed download"})
 	assertBulkResults(t, d, download.TaskActionPause,
-		[]string{"queued", "paused", "failed"},
-		[]string{"", "", ""})
+		[]string{"queued", "paused", "failed", "recover"},
+		[]string{"", "", "", ""})
 
-	items, err := d.List()
+	items, err := d.mgr.List(t.Context())
 	if err != nil || len(items) != 5 {
 		t.Fatalf("List = %+v, %v", items, err)
 	}
@@ -45,7 +45,8 @@ func TestDesktopBulkActionReportsMixedResultsAndKeepsSuccessfulChanges(t *testin
 		if item.ID == "done" && item.Status == download.StatusCompleted {
 			continue
 		}
-		if item.ID == "recover" && item.Status == download.StatusFailed && item.Recovery == download.RecoveryRestartRequired {
+		// A retry of a refused source stays strict about the saved bytes.
+		if item.ID == "recover" && item.Status == download.StatusPaused && item.Recovery == download.RecoveryValidateSource {
 			continue
 		}
 		if (item.ID == "paused" || item.ID == "queued" || item.ID == "failed") && item.Status == download.StatusPaused {
@@ -89,7 +90,7 @@ func TestDesktopBulkRemovalSeparatesRecordsAndFiles(t *testing.T) {
 			t.Errorf("unexpected file cleanup failure: %+v", result)
 		}
 	}
-	if items, err := d.List(); err != nil || len(items) != 0 {
+	if items, err := d.mgr.List(t.Context()); err != nil || len(items) != 0 {
 		t.Fatalf("List after removal = %+v, %v; want no records", items, err)
 	}
 	for path, want := range map[string]string{

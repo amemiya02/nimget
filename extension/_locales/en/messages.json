@@ -15,13 +15,10 @@
     "message": "Awaiting approval"
   },
   "pendingDetail": {
-    "message": "In NimGet, open Settings → Browser extensions. Match the request ID and enter the approval code."
+    "message": "In NimGet, open Settings → Browser. Match the request ID and enter the approval code."
   },
   "connected": {
     "message": "Connected"
-  },
-  "connectedDetail": {
-    "message": "Manage this connection in NimGet’s Browser extensions settings."
   },
   "denied": {
     "message": "Pairing denied"
@@ -131,8 +128,8 @@
   "handoffForgotten": {
     "message": "Handoff dismissed. Check NimGet’s queue for any task it may have accepted."
   },
-  "captureSettingsTitle": {
-    "message": "Automatic capture"
+  "captureExclusions": {
+    "message": "Exclusions"
   },
   "captureEnabled": {
     "message": "Send browser downloads to NimGet"
@@ -153,7 +150,7 @@
     "message": "Enter extensions such as .zip, .iso or .tar.gz, separated by commas or new lines."
   },
   "captureSave": {
-    "message": "Save capture settings"
+    "message": "Save exclusions"
   },
   "captureInvalidSites": {
     "message": "Enter hostnames only, without a scheme, port or path."
@@ -162,10 +159,13 @@
     "message": "Enter file extensions such as .zip or .tar.gz."
   },
   "captureSettingsSaved": {
-    "message": "Capture settings saved."
+    "message": "Exclusions saved."
   },
   "captureSettingsFailed": {
     "message": "The browser couldn’t save the capture settings."
+  },
+  "captureSettingsUnreadable": {
+    "message": "The browser couldn’t read the capture settings."
   },
   "captureUnsupported": {
     "message": "NimGet can’t download this link, so the browser kept it."

@@ -1,92 +1,108 @@
-# NimGet visual design: Daylight departure board
+# NimGet visual design
 
-The visual system for the desktop app (`app/frontend`) and the browser extension
-(`extension/popup.css`). The root `DESIGN.md` is the engineering contract; this file
-covers only how NimGet looks and moves. Product facts live in the root `PRODUCT.md`.
+This file covers how the desktop app (`app/frontend`) looks and moves. The browser
+extension (`extension/popup.css`) copies the colour tokens. The root `DESIGN.md` is the
+engineering contract, and product facts live in the root `PRODUCT.md`.
 
-## Idea
+## Principles
 
-The queue reads like a departures board: what is leaving now, what is waiting, and
-when each file arrives. Users glance at the window and leave, so every row answers
-the same questions in fixed columns: status, file, progress (with time left under
-the bar), and speed. Warm stone and graphite carry everything; one teal accent
-marks what is moving. Status colours appear only on status.
+- Glanceable first. Running downloads come first, and every row answers the same
+  questions in the same columns.
+- Quiet by default. Structure comes from hairlines, alignment and type weight.
+- Colour appears only where something moves or where the user must act.
+- Each fact is stated once. A row gives its status in words, not also as a badge, a tint
+  and an edge bar.
 
-## Colour
+## Tokens
 
-Tokens live in `src/styles.css` on `:root`. Dark values are defined twice, under
-`prefers-color-scheme: dark` (system) and `:root[data-theme="dark"]` (explicit
-choice). The extension uses the same values through `light-dark()`.
+`src/styles.css` is the single source. Colours exist only in its two token blocks.
+`theme.ts` resolves the theme into `data-resolved-theme`, because WKWebView on macOS 13
+has no `light-dark()`. `tests/styles.spec.ts` checks the contrast of the pairs in use
+(WCAG 2.2 AA) and rejects a colour literal anywhere else.
 
-| Token | Light | Dark | Job |
+| Token | Light | Dark | Use |
 |---|---|---|---|
-| `--bg` | `#f9f8f6` | `#161719` | content pane |
-| `--sidebar` | `#f1efeb` | `#111214` | navigation rail |
-| `--surface` / `--raised` | `#fdfcfa` | `#1c1d20` / `#232428` | cards, dialogs, menus |
-| `--text` / `--text-2` / `--text-3` | `#1c1b18` / `#56534c` / `#68645c` | `#ecedee` / `#a9acb2` / `#8b8e95` | primary, secondary, quiet text (all ≥ 4.5:1 on `--bg` and `--selected`) |
-| `--border` / `--border-strong` | `#e5e2dc` / `#d3cfc7` | `#2a2c30` / `#3a3c41` | hairlines, control outlines |
-| `--selected` / `--row-hover` | `#ebe8e2` / `#f2f0ec` | `#24262a` / `#1c1d20` | solid row states (actions sit on them) |
-| `--accent` | `#0f7b6c` | `#4cbfaa` | primary buttons, progress, focus, running |
-| `--accent-text` / `--accent-soft` | `#0b6a5d` / `#e2f1ed` | `#6fd3c1` / teal 14% | running tag, speed figures |
-| `--green` / `--red` / `--amber` | `#2f6f37` / `#c42d2d` / `#965a00` | `#86d095` / `#ff8077` / `#f0b350` | completed, failed, high priority |
+| `--rail` | `#f3f2ef` | `#131416` | sidebar; `--rail-glass` is its translucent form on macOS |
+| `--page` | `#fbfaf9` | `#18191c` | content |
+| `--raised` | `#ffffff` | `#222429` | dialogs, menus, notices, fields, buttons |
+| `--hover` | `#f3f2ef` | `#1f2124` | hovered row, opaque because the row actions sit on it |
+| `--selected` | `#e3efec` | `#1c312d` | current or selected row, filter, tab, menu entry |
+| `--line` | `#e7e5e0` | `#2a2c31` | hairlines, progress track |
+| `--line-button` | `#c9c8c4` | `#484b52` | button border |
+| `--line-strong` | `#88847b` | `#767a83` | outline of fields and checkboxes, at least 3:1 |
+| `--ink` | `#1b1a18` | `#eceded` | primary text |
+| `--ink-2` | `#55524c` | `#a8abb1` | secondary text, icons |
+| `--ink-3` | `#6a675f` | `#9196a0` | labels, hints, progress that does not move |
+| `--accent` | `#0d7a6b` | `#12806f` | fill of the primary button, switch and checkbox |
+| `--accent-hover` | `#0a665a` | `#0f7060` | hovered primary button |
+| `--on-accent` | `#ffffff` | `#ffffff` | text on `--accent` and `--danger-fill` |
+| `--accent-ink` | `#0a6558` | `#5fcfbb` | focus outline, running progress, graph, text actions |
+| `--accent-tint` | `#e3f0ed` | `#17302c` | update banner, information line, graph area |
+| `--danger` | `#b92c2c` | `#ff8a80` | failure text and icons |
+| `--danger-fill` | `#b92c2c` | `#b73a34` | destructive button |
+| `--danger-tint` | `#fbeceb` | `#3a2020` | hovered destructive menu entry |
+| `--warn` | `#8a5200` | `#e9b04f` | missing-file warning |
+| `--warn-tint` | `#fbf1e0` | `#33291a` | background for a warning, not used yet |
 
-No surface is pure white or black. Chrome is neutral; the accent never decorates:
-icon tiles in empty states, dialogs, and the clipboard card stay neutral, and only
-status tones (failed, warning, done) tint theirs. Native controls pick up the palette
-through `accent-color`, `scrollbar-color`, `caret-color`, and `::selection`.
+`--dim`, `--shadow-menu`, `--shadow-dialog` and `--chevron` also differ by theme.
 
-## Type
-
-Geist Variable (SIL OFL, bundled from `@fontsource-variable/geist`), falling back
-to Segoe UI Variable / SF and then PingFang SC or Microsoft YaHei for Chinese.
-The extension uses the system stack to stay small.
-
-| Role | Size / weight |
+| Scale | Values |
 |---|---|
-| Body, rows | 13.5px / 400–550 |
-| Secondary, notes, tags | 12–12.5px |
-| Page title | 19px / 650, -0.02em |
-| Dialog title | 16px / 650 |
-| Board figure (total speed) | 28px / 650, -0.03em |
+| Space | 4, 8, 12, 16, 24, 32 px |
+| Type | 11 minor labels, 12 notes and labels, 13 body and rows, 15 dialog titles, 18 page title, 24 total speed |
+| Weight | 400, 550, 650 |
+| Radius | `--r-field` 4 px, `--r` 6 px (buttons, notices), `--r-dialog` 10 px (dialogs, menus) |
+| Motion | `--state` 120 ms, `--entry` 180 ms, one easing |
 
-Every figure (bytes, speed, time, counts) uses `font-variant-numeric: tabular-nums`.
-Monospace (system `ui-monospace`) for URLs, cURL text, the pairing code, version
-strings, and the board's column labels (10.5px, uppercase, +0.06em).
+The typeface is Geist Variable (SIL OFL, bundled), then the system face, with PingFang SC
+or Microsoft YaHei for Chinese. Changing figures use tabular numerals. The monospaced
+face is for links, paths and codes.
 
-## The board
+## Layout
 
-- One CSS grid serves the column labels and every row (`.task-columns`, `.row`).
-- `.list` is a size container. At 720px and wider, rows lay out as
-  `checkbox · status · file · progress/arrival · speed · size`; narrower, each row
-  stacks name, bar, and a facts line. DOM order never changes, so each text exists
-  once (tests rely on it) and `.row-facts` switches to `display: contents`.
-- Status is a small square-cornered tag (`--r-sm`): filled dot for running,
-  completed, and failed; a ring for queued and paused.
-- Progress is a native `<progress>` labelled by the file name, styled through
-  `::-webkit-progress-value` / `::-moz-progress-bar`; unknown sizes use the
-  indeterminate state, slowed under reduced motion.
-- Hover, focus, or selection swaps the size figure for quick actions, which sit on
-  a solid background and may extend left over the speed cell.
+- The sidebar is 208 px wide. Its controls keep their height and only the filters scroll.
+  In a window lower than 600 px the total speed is one line without a graph. The count of
+  failed downloads is the only coloured count.
+- The list has one 36 px header. It holds the column labels, and with a selection the bulk
+  actions replace them in place, so nothing below moves.
+- All and Active are grouped: Downloading, Queued, Failed, Paused, Completed. Group
+  headers are 28 px high and sticky.
+- The smallest window is 820 × 500. Every control stays inside it.
 
 ## Components
 
-- Radii: 5px (`--r-sm`), 7px (`--r`), 10px (`--r-lg`, dialogs, menus, cards). Nothing
-  rounder, except progress tracks and switches.
-- Hierarchy comes from hairlines and surface steps. Shadows only lift floating
-  layers (menus, toasts, dialogs) and stay tight. No backdrop blur in content; the
-  macOS window translucency behind the sidebar is the platform's, not ours.
-- Buttons 32px, radius 7px; primary is teal, danger red; small 28px. Pressing
-  drops a button 1px, with no transition.
-- Fields 34px with a teal focus ring (`0 0 0 3px --accent-ring`).
-- `<select>` opts into `appearance: base-select` where supported, with a themed
-  picker; elsewhere a native select with a drawn chevron.
-- Dialogs are native `<dialog>` opened with `showModal()`. Entry fades with
-  `@starting-style`; the small rise runs only without reduced motion.
-- Menus keep their ARIA menu roles; hover and focus use `--selected`, and
-  destructive items tint red instead of filling.
+- **Row.** 48 px high, on the grid of the header: checkbox, file, progress, speed, time,
+  size. The file column stops at 720 px and progress takes the rest. The note under the
+  name states the status once, then the facts. Row actions appear on hover, focus and
+  selection, on the row's own background over time and size. In a list narrower than
+  720 px, speed, time and size move into the note and two actions stay visible.
+- **Progress.** A native `<progress>`, 4 px high: accent while running, neutral otherwise,
+  indeterminate when the size is unknown, and absent on completed rows.
+- **Long lists.** 100 rows are mounted, and more follow on scrolling or by keyboard.
+  Progress renders only its own row, and rows never animate to a new place.
+- **Buttons.** 32 px, or 28 px when small. A dialog has at most one primary button. Ghost
+  buttons have no border and are for toolbars and rows.
+- **Fields.** 32 px with a `--line-strong` outline and a visible label. The focus outline
+  is 2 px of `--accent-ink`, here and everywhere else.
+- **Menu.** One primitive for the header and the rows: arrow keys, Home, End, type-ahead,
+  Escape, and Tab to close. It stays inside the window and gives the focus back.
+- **Dialog.** A native `<dialog>` with a plain dim backdrop, a title, a scrolling body and
+  a fixed footer. When the element that had the focus is gone, the focus goes to the current
+  row, or else to the search.
+- **Notices.** One stack, bottom right: at most three messages and one clipboard offer.
+  Errors and offers stay until dismissed. Other messages leave after 4 s and wait while
+  hovered, focused, behind a dialog, or while the window is in the background.
+- **Cursor.** It follows a download that moves to another group by itself. When the user
+  pauses, resumes or retries one, or a download leaves the view, the cursor stays in place
+  and takes the nearest row, so several can be handled in turn. The focus goes along, and
+  to the search only when no row is left. The list scrolls to it only after the user's own
+  action, because they may be reading elsewhere.
+- **States.** Loading shows six skeleton rows and no count. A stopped service replaces the
+  list with what to do and the error text. "No downloads yet" appears only for a queue
+  that is loaded and empty.
+- **Settings.** Theme and language preview at once and revert on Cancel. Everything else
+  waits for Save, because a half-typed proxy would stop running transfers.
 
-## Motion
-
-150–200ms state transitions on `cubic-bezier(0.16, 1, 0.3, 1)`. Progress fills
-ease to their new width. No decorative pulses. `prefers-reduced-motion` cuts
-durations to near zero.
+Shadows belong to floating layers only. There are no gradients, glows, pulses or blurred
+backdrops; the translucent sidebar on macOS is the window's own material. With
+`prefers-reduced-motion`, durations are close to zero and the indeterminate bar is slow.

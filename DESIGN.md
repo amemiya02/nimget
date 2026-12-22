@@ -5,11 +5,6 @@
 A cross-platform download manager with a desktop GUI and CLI. A paired Chrome or Edge
 extension can send downloads to the desktop app.
 
-Revision 2 (2026-09-27) records the scope review in section 14. Where it conflicts with
-revision 1, this document wins.
-
-Section 10 describes Windows release preparation and source distribution.
-
 ---
 
 ## 0. Project conventions
@@ -57,22 +52,23 @@ no Windows service).
 ## 2. Layout
 
 ```text
-internal/engine/   engine.go scheduler.go ranged.go single.go checkpoint.go checksum.go
-                   retry.go transport.go prealloc_*.go diskfree_*.go runner.go
-internal/hls/      hls.go playlist.go fetch.go
-internal/remux/    optional system-ffmpeg remux
-internal/manager/  manager.go filename.go destination.go
-internal/settings/ settings.go (settings document, schedule rules)
-internal/netproxy/ manual and system proxy
-internal/store/    sqlite.go crypto.go migrations/
-internal/api/      http.go sse.go auth.go
-internal/service/  composition and lifecycle, shared by both hosts
-cmd/nimget/          headless service + CLI (cobra) — must NOT import wails
-app/               wails v3 main + frontend/ (react-ts)
+internal/engine/      ranged and single-stream HTTP downloads (section 3)
+internal/hls/         HLS playlists, segments, and assembly
+internal/magnet/      BitTorrent client for magnet downloads
+internal/partialfile/ safe creation, ownership, and removal of partial files
+internal/remux/       optional system-ffmpeg remux
+internal/manager/     queue, scheduler, commands, file names, magnet publication (section 4)
+internal/settings/    settings document, schedule rules
+internal/netproxy/    manual and system proxy
+internal/store/       SQLite rows and sealed values
+internal/api/         loopback HTTP and SSE (section 5)
+internal/service/     composition and lifecycle, shared by both hosts
+cmd/nimget/           headless service + CLI (cobra) — must NOT import wails
+app/                  wails v3 main + frontend/ (react-ts)
+extension/            Chrome and Edge extension (section 6)
 ```
 
-The public `downloader/` package is removed after the M1 cutover. nimget makes no
-library-API stability promise; everything lives under `internal/`.
+nimget makes no library-API stability promise; everything lives under `internal/`.
 
 ---
 
@@ -84,14 +80,12 @@ library-API stability promise; everything lives under `internal/`.
 each own an interval `[cursor, end)`. When a connection finishes or fails, the largest
 remaining in-flight interval is split at the midpoint of its unread bytes and the upper
 half is reassigned. A connection that owns a range keeps reading up to its current `end`,
-which the scheduler may lower concurrently.
+which the scheduler may lower concurrently. A connection that finds nothing to split
+waits until every byte is written, because a failed one gives its range back.
 
 The checkpoint is the **persisted list of remaining intervals** (per-connection cursors
 included), not a completion bitmap. Progress and resume granularity are therefore bytes,
 not chunks. The minimum split size is 1 MiB.
-
-This replaces the chunk-queue + completion-bitmap model in `downloader/`. The cutover is
-gated on the test suite in section 8.
 
 ### 3.2 Transport
 
@@ -111,7 +105,9 @@ segTransport := &http.Transport{
 
 The probe request keeps default negotiation so server capability is observed
 honestly. If HTTP/1.1 is refused, fall back to single-stream HTTP/2. Probe and
-segment responses must agree on the validator (section 3.3).
+segment responses must agree on the validator (section 3.3). A file too small to split
+(under 2 MiB) reuses the probe's connection, whatever its protocol, and saves the time to
+open another.
 
 When a download probe receives a full `200 OK` response, the single-stream
 downloader can consume that body directly. The probe timeout governs the
@@ -136,6 +132,37 @@ Every segment response is checked for `206`, a matching `Content-Range` start, a
 same total size. A mismatch aborts the download as "resource changed". A user-supplied
 checksum (section 3.8) is the final backstop.
 
+`Content-Range` names the size even when it comes with a `200`. If the probe cannot tell
+the size (`bytes 0-0/*`, or a `416` without one), a plain GET follows. A GET whose size
+differs from the probe's counts as a changed source.
+
+"Restart from zero" applies to the same file only. After a lost connection the first
+answer is often the login page of a Wi-Fi network, and an expired link may lead to a short
+clip or an error document. An answer whose size is not that of the file begun, now or in
+an earlier run, is therefore judged before anything on disk changes, even if there are no
+saved bytes to lose:
+
+- An HTML page is never taken for the file, unless a page was asked for (`.html`), which
+  may vary in size. A queued download waits and tries again by itself, as after a lost
+  connection (4.1). If the page is what the user wants, a restart accepts it.
+- With any other answer, or if the source keeps changing, a queued download becomes
+  `restart-required`: restarting is the user's decision. A retry stays possible and
+  discards nothing. The command line restarts by itself while the source offers ranges,
+  as for a new version, and otherwise fails.
+
+The same holds for part of an HLS stream whose source is no longer a playlist, and an HTML
+page is no playlist, key or segment either. There the content decides, because some servers
+label segments and keys as HTML. A playlist with another number of segments is another
+stream, and with the same number the same one under fresh links (3.7). A file whose size
+was never known cannot be checked this way. An answer without a length is judged by its
+end if there is nothing to resume: too short counts as a lost connection, too long as
+another file.
+
+After `restart-required` or with a refreshed link, saved bytes are used only with proof:
+the size and an unchanged `ETag` or `Last-Modified` at the same final URL, a strong `ETag`
+and a comparison of the saved bytes at another one, or for HLS an unchanged plan (3.7).
+Once a run has accepted the source, the ordinary rules apply again.
+
 ### 3.4 Timeouts
 
 **Stall timeout, not a request timeout.** A connection fails when it receives zero bytes
@@ -151,7 +178,11 @@ download's per-connection average for at least 3 s and its remaining interval is
 enough to split, its request is aborted and the range reconnects on a fresh connection;
 any idle connection also steals the upper half. A connection that exhausts its retries
 while others are alive (for example against a per-client connection cap) retires and
-leaves its range to them; only the last connection standing fails the download.
+leaves its range to them; only the last connection standing fails the download. Idle
+connections take over a failed range at once. After an answer with `Retry-After`, only a
+connection that has received data since does; the others wait as long as it asks. The
+download fails after as many such waits as a connection has attempts, if no byte arrived
+meanwhile and no other request is open.
 
 ### 3.5 Disk
 
@@ -165,8 +196,8 @@ Free-space precheck (`size + 64MiB`) before starting, then physical preallocatio
 | fallback | `Truncate(size)` |
 
 Deliberately **not** using Windows `SetFileValidData`: it requires a privilege and can
-expose stale disk contents. `fsync` on checkpoint only, never per write. A final
-checkpoint is written on cancel.
+expose stale disk contents. `fsync` on checkpoint only, never per write, and no checkpoint
+while no byte arrives. A final checkpoint is written on cancel.
 
 ### 3.6 Salvaged from the existing implementation
 
@@ -200,11 +231,20 @@ unsupported-media failure.
 
 HLS resume granularity is **whole segments**. AES-128 key fetch and decryption are
 included. MPEG-TS segments are concatenated byte-for-byte into a playable `.ts`; fMP4
-segments are concatenated after their init segment. Segments stream to disk (never
-whole in memory) and finished ones are kept in a `dest.hls/` directory. The
-fingerprint includes exact media and key request URLs, byte ranges, and the
-playlist request context. A changed plan restarts assembly with freshly fetched
-segments. Sensitive headers stay
+segments are concatenated after their init segment.
+
+Finished segments are appended in playlist order to one file, `dest.hls/assembly`,
+which becomes the destination by rename. A segment that waits for an earlier one is
+held in memory: at most 4 MiB per segment and 32 MiB in all, and in a temporary file
+beyond that. Every 2 seconds the assembly is synced, and then `dest.hls/state.json`
+records its segment count and length. After a crash the assembly is cut back to that
+record, so the segments appended since then and those still waiting are fetched again. A
+pause or an error also saves the waiting segments as `NNNNNN.seg`.
+
+The fingerprint in `state.json` includes exact media and key request URLs, byte
+ranges, and the playlist request context. A changed plan restarts assembly with
+freshly fetched segments, except that in the queue one of another length is
+`restart-required` (3.3). Sensitive headers stay
 within the playlist's security origin. The engine hands a URL ending in `.m3u8`, or a
 probe answered with an HLS `Content-Type`, to the HLS source. The selected variant
 produces an unsupported-media failure if it references a separate audio, video, or
@@ -220,12 +260,20 @@ Optional checksum in `algo:hex` form, accepted by the CLI and the service API:
 Hierarchical token buckets applied by wrapping the network reader, so they compose:
 
 ```text
-resp.Body -> limitedReader{global, perDownload} -> WriteAt
+limitedBody{global, perDownload}: admit -> resp.Body.Read -> WriteAt
 ```
 
 `golang.org/x/time/rate` provides bucket, burst, and live `SetLimit` for scheduled
-off-peak caps. Reads are waited in slices no larger than the bucket burst. No custom
-limiter.
+off-peak caps. A read is admitted before it happens, for at most 100 ms of the limit at a
+time, so a new limit takes effect at once even after a much higher or lower one. The
+connections of a download take turns and sleep until the bucket can afford the next read
+instead of reserving ahead: `SetLimit` does not shorten a reservation already made. They
+reserve ahead only while the bucket owes more than downloads have reserved, because the
+magnet client, which shares the global bucket, always does.
+
+A download waits for its own limit first and then queues for the global one, which serves
+the waiting downloads in order with equal grants. So a download without its own limit gets
+the same share as the others, not what the smaller reads of the limited ones leave over.
 
 ### 3.10 Remux
 
@@ -239,11 +287,11 @@ ffmpeg -i in.ts -c copy -movflags +faststart out.mp4
 It runs as a child process, so failures stay isolated. Without ffmpeg the `.ts` file is
 the final output. No LGPL obligations arise because nothing is redistributed.
 
-### 3.11 Magnet downloads (planned)
+### 3.11 Magnet downloads
 
-The first release accepts `magnet:` links in the desktop New Download dialog and
-through `nimget add`. Both entry points submit to the shared service queue.
-Browser handoff, OS link association, and `.torrent` import are follow-up work.
+`magnet:` links are accepted in the desktop New Download dialog, from the clipboard
+offer, and through `nimget add`. All of them submit to the shared service queue.
+Browser handoff, OS link association, and `.torrent` import are not supported.
 
 Support public v1 (`btih`, including hex and base32), v2 (`btmh`), and hybrid links.
 Each magnet download retrieves all files in the torrent. A single-file torrent
@@ -351,6 +399,12 @@ Single ordered queue with a max-concurrent setting, three priority levels, and a
 per-host connection ceiling (so four downloads at eight connections each do not
 become thirty-two sockets against one server).
 
+**The queue lives in memory; SQLite is its durable copy.** The manager is the only
+writer of download rows. It loads them once at start, stores every change except live
+progress before applying it, and answers all reads from memory. One mutex guards the
+queue. Transfers, hashing, and moving finished files run without it, in a *job* that
+owns its task's files until its result is recorded. A task has at most one job.
+
 | Setting | Default | Range |
 |---|---|---|
 | Connections per download | 8 | 1–32 |
@@ -361,6 +415,7 @@ become thirty-two sockets against one server).
 scheduler tick:
   while active < maxConcurrent:
     next = highest priority, then FIFO
+    if next still has a job, or waits for a retry: skip
     if hostConns[next.host] >= hostCap: skip
     start(next)
 ```
@@ -374,11 +429,28 @@ queued -> running -> completed
             |  ^
             v  |
           paused        running -> failed -> (retry) -> queued
-any non-running state -> deleted (optionally removing the file)
+                        running -> (connection lost) -> queued, with retryAt
+any state -> deleted (optionally removing the file)
 ```
 
 - Transitions are validated; for example a `completed` item cannot be paused. A
   download that finishes while a pause races it is recorded as `completed`.
+- Commands never fail because a transfer is running. Pause records the new state at
+  once while the job saves its progress; a resume in that window starts when the job
+  has ended. Delete cancels the job and waits for it, removes the row, and only then
+  removes the files. If the caller stops waiting first, the download stays paused. A
+  bulk delete removes idle downloads at once, whatever the running ones do. A new source
+  needs a download that is paused, failed or waiting for a retry, and a restart one that
+  is `restart-required` or got a web page.
+- A web download that loses its connection (refused, reset, timed out, stalled, no DNS
+  answer, HTTP 408, 429, 502, 503, 504, or a login page as in 3.3) returns to the queue
+  after the engine's own retries are used up. It starts again after 10 s, 20 s, 40 s and so on, at most 10 min
+  apart, keeps its partial data, and frees its slot meanwhile. Getting further than ever
+  before resets the wait; merely receiving bytes does not, because a source that cannot
+  resume starts over each time. After 12 attempts without that, a little over an hour, it
+  fails. The user's own retry, a new source, and a restart grant the attempts again.
+  Every other failure needs the user and fails at once, except that a stored request
+  which cannot be read, perhaps because the database is busy, is tried again likewise.
 - At most one item may use a destination; a second `add` is rejected.
 - Items left `running` without a runner (after a crash, or a failed store write)
   are reset to `queued` at start and on every flush tick, and resume.
@@ -386,8 +458,8 @@ any non-running state -> deleted (optionally removing the file)
   backoff instead of failing it.
 - Destination confinement (5.1) is re-checked when a download starts and before
   its files are deleted.
-- Shutdown cancels runners, **waits for them to exit and checkpoint**, then closes the
-  store. If the listener fails, the process exits non-zero.
+- Shutdown cancels runners, **waits for them to exit and checkpoint**, and for file
+  removals that have begun, then closes the store. If the listener fails, the process exits non-zero.
 - Progress lives in memory and is pushed as events. SQLite is written on state
   transitions and asynchronously every 5 s, never under an engine lock. SQLite runs in
   WAL mode with `synchronous=NORMAL` and a `busy_timeout`.
@@ -487,7 +559,8 @@ Authenticated downloads can be added by:
 
 - **cURL import** — paste a request copied with the browser's DevTools
   "Copy as cURL"; the URL, cookies, referer, user agent, and headers are captured.
-- **Clipboard monitor** — detects copied URLs and cURL commands and offers to add them.
+- **Clipboard monitor** — detects copied cURL commands, and URLs and magnet links, and
+  offers to add them.
 
 The video overlay and "download all links on page" are deferred.
 
@@ -503,9 +576,8 @@ resume after restart asks for them again. The database file alone is useless if 
 When a resume gets `401`/`403`, the UI shows "re-authenticate (paste cURL again)" rather
 than a bare error.
 
-Logging is `slog` JSON to a size-capped rotating file (10MB × 3) in the app data
-directory, with a level selector in settings and a log pane in the GUI offering a
-re-scrubbing "copy for bug report" button.
+Logging is `slog` JSON. The desktop app writes a size-capped rotating file (10 MB, with
+three older files) in the app data directory; the headless service writes to stderr.
 
 **Never logged:** `Authorization`, `Cookie`, `Set-Cookie`, the API token, source URLs,
 and arbitrary origin response bodies. Users paste logs into public issues.
@@ -557,6 +629,7 @@ compared with `aria2c -x16 -s16`:
 |---|---|---|
 | `modernc.org/sqlite` | service | pure-Go store, no cgo, clean cross-compile |
 | `golang.org/x/time/rate` | engine | token buckets |
+| `golang.org/x/net/http2` | service | recognizes a broken HTTP/2 stream as a lost connection |
 | `golang.org/x/sys` | service | platform syscalls, advisory locks, system proxy |
 | `github.com/zalando/go-keyring` | service | Keychain / DPAPI |
 | `github.com/spf13/cobra` | CLI | subcommands, help, completions |
@@ -601,51 +674,22 @@ checkout and rebuild.
 
 ---
 
-## 11. Milestones
-
-| | Tag | Deliverable | Done when |
-|---|---|---|---|
-| **M0** | — ✅ | Current engine wired through service + SQLite + API + minimal React table. | Done. |
-| **M0.5** | v0.1 ✅ | Hardening: git, green `go vet`/`go test`, local authorization (5.1), advisory locks, lifecycle and restart recovery (4.1), async progress persistence, `slog` with redaction, LICENSE/NOTICE, `nimget version`, README fixes, CI matrix. | CI green with `-race` on three OSes; API contract tests cover authorization denial; `kill -9` mid-download, restart, and the download resumes. |
-| **M1** | v0.2 ✅ | Engine rewrite: work-stealing intervals, stall timeout and slow-connection replacement, validator table, HTTP/1.1 forcing with h2 fallback, free-space precheck, preallocation, checksums; `downloader/` removed. | Fault-injection suite and crash-resume ×100 green on three OSes; performance gate met. |
-| **M2** | v0.3 ✅ | Manager and network: priorities, connection defaults and host cap, hierarchical limiters, time-based scheduler, filename resolution and placement, manual and system proxy, per-site settings. | Deterministic fake-clock scheduler tests; system-proxy integration tests on macOS and Windows. |
-| **M3** | v0.6 ✅¹ | GUI: Wails v3, in-process service, bindings and event bus, tray/menubar, notifications, sparkline, settings, drag-drop, open/reveal folder, cURL import, clipboard monitor, keyring-encrypted secrets. | Manual checklist passes on macOS and Windows. |
-| **M4** | v0.6 ✅¹ | Extras: batch URL patterns, queue import/export, completion actions (open, sleep, shut down). | Unit tests plus manual checklist. |
-| **M5** | v0.6 ✅ | HLS: playlist parsing, AES-128, TS/fMP4 concatenation, optional system-ffmpeg remux. | Hostile-HLS fault tests green for clear and encrypted streams. |
-| **M6** | v1.0 ✅ (historical) | Binary distribution and install checks, retired on 2026-10-11 in favor of source startup. | Current source startup is documented in `docs/source.md`; source tests and builds remain in CI. |
-
-Windows release preparation has since been restored. The [desktop checklist](docs/desktop-checklist.md)
-tracks desktop behavior, and the [Windows release guide](docs/windows-release.md) describes
-the additional release checks.
-
-¹ M3, M4, and M5 shipped together in v0.6. Their automated checks pass in CI (unit tests,
-the desktop build on macOS and Windows, current bindings); the manual checklist
-(`docs/desktop-checklist.md`) still has to be run on macOS and Windows.
-
-Deferred beyond v1.0: DASH, bundled ffmpeg, PAC,
-global hotkey, download-all-links, code signing, Linux GUI.
-
----
-
-## 12. Open items
+## 11. Open items
 
 1. **Wails v3 stability** — track the 3.0 release; re-pin when it lands.
 2. **Store accounts** (Chrome Web Store, Firefox AMO, Edge Add-ons) — only when the
    extension is picked up. The Chrome Web Store fee conflicts with the zero-spend rule;
    decide then.
 
-Closed by revision 2: repository ownership (module path `github.com/amemiya02/nimget`), notarization and signing certificates (not pursued), minimal
-ffmpeg build script (ffmpeg is not bundled), and "v1 spans all four feature bundles".
+Deferred: DASH, bundled ffmpeg, PAC scripts, a global hotkey, download-all-links, code
+signing, and a Linux GUI.
 
 ---
 
-## 13. Accepted tradeoffs
+## 12. Accepted tradeoffs
 
-1. **Full dynamic segmentation** discards the tested chunk-bitmap crash recovery. The
-   revision 2 review re-confirmed it: the fixed 8 MiB chunk is the root cause of the
-   request-timeout, progress-granularity, and resume-granularity defects, so patching
-   the old engine would rebuild the new one piecemeal. The randomized crash-resume suite
-   exists to rebuild the lost confidence.
+1. **Interval checkpoints** are harder to trust than a chunk bitmap. The randomized
+   crash-resume suite (section 8) carries that weight.
 2. **Relaxed validators** (3.3) parallelize downloads without a strong ETag. Within one
    session the risk is a resource changing mid-transfer, which the total-size and
    `Content-Range` checks catch in practice; cross-session resume still needs a validator.
@@ -655,31 +699,3 @@ ffmpeg build script (ffmpeg is not bundled), and "v1 spans all four feature bund
 5. **No SSE replay**: a reconnecting client gets a snapshot, not missed history.
    Lifecycle history, if ever needed, belongs in the store.
 6. **HLS without bundled ffmpeg**: output is `.ts` unless the user has ffmpeg.
-
----
-
-## 14. Revision 2 scope review (2026-09-27)
-
-A read-only audit found that the only live download path is `downloader/downloader.go`.
-The M1/M2 files under `internal/engine` and `internal/manager` were written but not
-wired, and partly incomplete (no re-splitting of owned intervals, a limiter that spins on
-requests larger than its burst, a check-then-create collision loop). `go vet ./...`
-failed on `app/` tests that reference missing symbols.
-
-Historical decisions from the review are recorded below. Sections 6 and 10 describe
-the current browser and distribution scope.
-
-| Topic | Decision |
-|---|---|
-| Scope | Core + GUI at IDM parity; extension deferred |
-| Users | Desktop (macOS, Windows) and headless Linux; no library API promise |
-| Speed | Performance gate against aria2c (section 8) |
-| Protocols | HTTP(S) and HLS; DASH deferred |
-| GUI | Wails v3 beta, pinned; service embedded in the GUI process; bindings, not HTTP |
-| Linux | CLI and service tier 1; no GUI |
-| Auth downloads | cURL import + clipboard monitor; secrets encrypted with the OS keyring |
-| Local API | Token, Host allowlist, JSON-only, Origin rejection, destination confinement |
-| Engine | Finish the interval engine; stall timeout; RFC 9110 validator table |
-| Connections | 8 per download (max 32), 16 per host, 1 MiB minimum split |
-| Distribution | Source-only from 2026-10-11 until Windows release preparation was restored |
-| Order | Hardening (M0.5) before the engine rewrite; proxy in M2; extras before HLS |

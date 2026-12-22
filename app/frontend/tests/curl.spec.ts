@@ -28,3 +28,18 @@ for (const [url, sameOrigin] of [
     else expect(requests[0]).not.toHaveProperty("headers");
   });
 }
+
+test("typing a cURL command keeps its field in view", async ({ page }) => {
+  await page.setViewportSize({ width: 820, height: 500 });
+  await mockDesktop(page, { ParseCurl: () => { throw new Error("unfinished"); } });
+  await page.goto("/");
+  await page.getByRole("button", { name: "New download", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New download" });
+  await dialog.getByText("Options", { exact: true }).click();
+  await dialog.locator(".modal-body").evaluate((element) => { element.scrollTop = 0; });
+  const links = dialog.getByRole("textbox", { name: /^Links/ });
+  await links.focus();
+  await page.keyboard.type("curl 'https://example.test/a", { delay: 10 });
+  await expect(dialog.getByRole("alert")).toHaveCount(1);
+  await expect(links).toBeInViewport({ ratio: 1 });
+});

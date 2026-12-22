@@ -53,9 +53,6 @@ func parseChecksum(value string) (*checksum, error) {
 }
 
 func (c *checksum) check(got []byte) error {
-	if c == nil {
-		return nil
-	}
 	if subtle.ConstantTimeCompare(got, c.want) != 1 {
 		return fmt.Errorf("%w: %s got %x, want %x", ErrChecksumMismatch, c.algo, got, c.want)
 	}
@@ -63,9 +60,6 @@ func (c *checksum) check(got []byte) error {
 }
 
 func (c *checksum) verify(data io.Reader) error {
-	if c == nil {
-		return nil
-	}
 	h := c.new()
 	bufPtr := transfer.GetBuffer()
 	defer transfer.PutBuffer(bufPtr)

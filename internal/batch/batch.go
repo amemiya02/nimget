@@ -19,20 +19,6 @@ import (
 // MaxURLs caps one expansion.
 const MaxURLs = 10000
 
-// Is reports whether text contains at least one multi-value batch group.
-func Is(text string) bool {
-	parts, err := parse(text)
-	if err != nil {
-		return false
-	}
-	for _, p := range parts {
-		if len(p) > 1 {
-			return true
-		}
-	}
-	return false
-}
-
 // Expand returns every URL the pattern describes, in order.
 func Expand(pattern string) ([]string, error) {
 	parts, err := parse(pattern)

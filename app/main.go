@@ -56,6 +56,8 @@ func main() {
 		Mac: application.MacWindow{
 			TitleBar: application.MacTitleBarHiddenInset,
 			Backdrop: application.MacBackdropTranslucent,
+			// Without it, Tab reaches text fields only, no button or checkbox.
+			WebviewPreferences: application.MacWebviewPreferences{TabFocusesLinks: application.Enabled},
 		},
 	})
 	desk.window = win

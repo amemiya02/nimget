@@ -1,22 +1,21 @@
 import { useId, useState, type FormEvent } from "react";
-import { Info } from "lucide-react";
-import { Desktop, Failure, Item, Patch, Phase, Recovery, SourceKind, Status } from "./api";
-import { bytes, parseOptionalConnections, parseSpeed, speedText, taskStatus } from "./format";
+import { Desktop, Failure, Item, Patch, Phase, Recovery, SourceKind, Status, message } from "./api";
+import { awaitsRetry, bytes, canRefresh, canRetry, dateText, displayURL, parseOptionalConnections, parseSpeed, progressText, speed, speedText, taskName, taskStatus } from "./format";
 import { useI18n } from "./i18n";
-import { taskFailure } from "./taskFailure";
-import { InputField, Modal } from "./ui";
-import { QueueStore, useQueueItem } from "./useQueue";
+import { failureTitle, retryReason, taskFailure } from "./taskFailure";
+import { CopyButton, InputField, Modal, RetryCountdown } from "./ui";
+import { useDownloadFiles } from "./useDownloadFiles";
+import { useQueueRow, type QueueStore } from "./useQueue";
 
-export default function TaskDetailsDialog({ queue, item: fallback, fileNotice, onClose, onRecover, focusFallback }: {
+export default function TaskDetailsDialog({ queue, item: listed, onClose, onRecover }: {
   queue: QueueStore;
   item: Item;
-  fileNotice?: string;
   onClose: () => void;
   onRecover: () => void;
-  focusFallback: () => void;
 }) {
-  const item = useQueueItem(queue, fallback.id) ?? fallback;
-  const { t } = useI18n();
+  const { item, bps } = useQueueRow(queue, listed);
+  const missing = useDownloadFiles([item])(item);
+  const { t, lang } = useI18n();
   const id = useId();
   const [priority, setPriority] = useState(item.priority);
   const [connections, setConnections] = useState(item.connections ? String(item.connections) : "");
@@ -27,71 +26,86 @@ export default function TaskDetailsDialog({ queue, item: fallback, fileNotice, o
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const failure = taskFailure(item);
+  const waiting = awaitsRetry(item);
   const restartRequired = item.recovery === Recovery.RecoveryRestartRequired;
   const failed = item.status === Status.StatusFailed;
+  const completed = item.status === Status.StatusCompleted;
   const magnet = item.sourceKind === SourceKind.SourceMagnet;
-  const showDirectConsent = magnet && item.status !== Status.StatusCompleted && !item.duplicateOf;
+  const showDirectConsent = magnet && !completed && !item.duplicateOf;
   const consentChanged = showDirectConsent && directConsent !== undefined;
+
+  const showError = (text: string, field: typeof invalid = null) => {
+    setInvalid(field);
+    setError(text);
+  };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (busy) return;
     const form = event.currentTarget;
-    setError("");
-    setInvalid(null);
+    showError("");
     const patch = new Patch();
     if (changed.priority) patch.priority = priority;
     if (consentChanged) patch.directConnectionAllowed = directConsent;
     if (changed.connections) {
       const count = parseOptionalConnections(connections);
       if (count === null) {
-        setInvalid("connections");
-        setError(t("details.connectionsError"));
+        showError(t("details.connectionsError"), "connections");
         form.querySelector<HTMLInputElement>("[name=connections]")?.focus();
         return;
       }
       patch.connections = count;
     }
     if (changed.speedLimit) {
-      try {
-        patch.speedLimit = parseSpeed(limit);
-      } catch {
-        setInvalid("speedLimit");
-        setError(t("details.speedError"));
+      const bps = parseSpeed(limit);
+      if (bps === null) {
+        showError(t("common.speedError"), "speedLimit");
         form.querySelector<HTMLInputElement>("[name=speedLimit]")?.focus();
         return;
       }
+      patch.speedLimit = bps;
     }
     setBusy(true);
     try {
       await Desktop.Update(item.id, patch);
       onClose();
     } catch {
-      setError(t("details.saveError"));
+      showError(t("details.saveError"));
       setBusy(false);
     }
   };
 
-  const done = bytes(item.completed);
   const retry = async () => {
     setBusy(true);
-    setError("");
-    setInvalid(null);
+    showError("");
     try {
       await Desktop.Retry(item.id);
       onClose();
     } catch {
-      setError(t("details.retryError"));
+      showError(t("details.retryError"));
       setBusy(false);
     }
   };
 
+  const optionField = (name: "connections" | "speedLimit", value: string, setValue: (value: string) => void) => ({
+    id: `${id}-${name}`,
+    name,
+    value,
+    disabled: busy,
+    "aria-invalid": invalid === name,
+    describedBy: invalid === name ? `${id}-help ${id}-error` : `${id}-help`,
+    onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
+      setValue(event.target.value);
+      setChanged({ ...changed, [name]: true });
+      if (invalid === name) showError("");
+    },
+  });
+
+  const source = displayURL(item.url);
   return (
     <Modal
-      icon={Info}
       title={t("details.title")}
       onClose={() => !busy && onClose()}
-      focusFallback={focusFallback}
       footer={
         <>
           <button type="button" disabled={busy} onClick={onClose}>{t("common.close")}</button>
@@ -101,51 +115,87 @@ export default function TaskDetailsDialog({ queue, item: fallback, fileNotice, o
         </>
       }
     >
-      <dl className="task-facts">
-        <dt>{t("details.destination")}</dt>
-        <dd>{item.destination || item.directory}{fileNotice && <div className="file-warning">{fileNotice}</div>}</dd>
+      <p className="filename" tabIndex={-1} data-initial-focus>{taskName(item)}</p>
+      <dl className="facts">
         <dt>{t("details.status")}</dt>
-        <dd>{taskStatus(item, t)}</dd>
-        <dt>{t("details.progress")}</dt>
-        <dd>{item.total > 0 ? t("row.of", { done, total: bytes(item.total) }) : done}</dd>
-      </dl>
-      {restartRequired ? (
-        <div className="task-recovery">
-          <p>{t("reauth.restartRequired")}</p>
-          <button type="button" disabled={busy} onClick={onRecover}>{t("row.recover")}</button>
-        </div>
-      ) : failed ? (
-        <div className="task-recovery">
-          <strong className="error-text">{t(`failure.title.${failure || "unknown"}`)}</strong>
-          <p>{t(`failure.help.${failure || "unknown"}`)}</p>
-          <div className="task-recovery-actions">
-            {failure === Failure.FailureAuthorization && (
-              <button type="button" disabled={busy} onClick={onRecover}>{t("row.reauth")}</button>
-            )}
-            {!item.duplicateOf && <button type="button" disabled={busy} onClick={() => void retry()}>{t("row.retry")}</button>}
+        <dd>
+          <div className="fact-status">
+            <span>{taskStatus(item, t)}</span>
+            {missing && <span className="warn-text">{missing.text}</span>}
+            {(failed || restartRequired) && <span className="danger-text">{failureTitle(item, t)}</span>}
+            {waiting && <RetryCountdown at={item.retryAt!} />}
+            {waiting && retryReason(item, t) && <span>{retryReason(item, t)}</span>}
           </div>
-        </div>
-      ) : item.recovery === Recovery.RecoveryValidateSource ? (
-        <p className="hint">{t("details.validating")}</p>
-      ) : null}
+          {(waiting ? failure : failed && !restartRequired) && <p className="muted">{t(`failure.help.${failure || "unknown"}`)}</p>}
+          {!failed && !restartRequired && item.recovery === Recovery.RecoveryValidateSource && <p className="muted">{t("details.validating")}</p>}
+          {(restartRequired || canRetry(item)) && (
+            <div className="fact-actions">
+              {(restartRequired || (canRefresh(item) && (failure === Failure.FailureAuthorization || failure === Failure.FailureWebPage))) &&
+                <button type="button" className="small" disabled={busy} onClick={onRecover}>{t(restartRequired ? "row.recover" : "row.reauth")}</button>}
+              {canRetry(item) && <button type="button" className="small" disabled={busy} onClick={() => void retry()}>{t(waiting ? "row.retryNow" : "row.retry")}</button>}
+            </div>
+          )}
+        </dd>
+        {source && (
+          <>
+            <dt>{t("details.source")}</dt>
+            <dd className="fact-link">
+              <span className="path">{source}</span>
+              <CopyButton text={item.url} label={t("details.copySource")} />
+            </dd>
+          </>
+        )}
+        <dt>{t("details.destination")}</dt>
+        <dd className="fact-link">
+          <span className="path">{item.destination || item.directory}</span>
+          {item.destination && !missing?.folderMissing && (
+            <button type="button" className="small" onClick={() => Desktop.Reveal(item.id).catch((err) => showError(message(err)))}>{t("row.reveal")}</button>
+          )}
+        </dd>
+        {item.total > 0 && <><dt>{t("details.size")}</dt><dd>{bytes(item.total)}</dd></>}
+        {!completed && item.completed > 0 && (
+          <>
+            <dt>{t("details.progress")}</dt>
+            <dd>{progressText(item, t)}{item.total > 0 && <span className="muted"> · {Math.floor((item.completed / item.total) * 100)}%</span>}</dd>
+          </>
+        )}
+        {bps > 0 && <><dt>{t("details.speed")}</dt><dd>{speed(bps)}</dd></>}
+        <dt>{t("details.added")}</dt>
+        <dd>{dateText(item.createdAt, "full", lang)}</dd>
+        {completed && <><dt>{t("details.finished")}</dt><dd>{dateText(item.updatedAt, "full", lang)}</dd></>}
+      </dl>
       <form id={`${id}-form`} className="task-options" onSubmit={submit}>
-        <div className="field">
-          <label className="field-label" htmlFor={`${id}-priority`}>{t("add.priority")}</label>
-          <select id={`${id}-priority`} name="priority" aria-describedby={`${id}-priority-hint`} value={priority} disabled={busy} data-initial-focus onChange={(event) => {
-            setPriority(Number(event.target.value));
-            setChanged({ ...changed, priority: true });
-          }}>
-            <option value={1}>{t("priority.high")}</option>
-            <option value={0}>{t("priority.normal")}</option>
-            <option value={-1}>{t("priority.low")}</option>
-          </select>
-          <span className="hint" id={`${id}-priority-hint`}>{t("details.priorityHint")}</span>
+        <div className="field-row">
+          <div className="field">
+            <label className="field-label" htmlFor={`${id}-priority`}>{t("add.priority")}</label>
+            <select
+              id={`${id}-priority`}
+              name="priority"
+              aria-describedby={`${id}-help`}
+              value={priority}
+              disabled={busy}
+              onChange={(event) => {
+                setPriority(Number(event.target.value));
+                setChanged({ ...changed, priority: true });
+              }}
+            >
+              <option value={1}>{t("priority.high")}</option>
+              <option value={0}>{t("priority.normal")}</option>
+              <option value={-1}>{t("priority.low")}</option>
+            </select>
+          </div>
+          {!magnet && (
+            <>
+              <InputField {...optionField("connections", connections, setConnections)} label={t("add.connections")} inputMode="numeric" placeholder={t("add.default")} />
+              <InputField {...optionField("speedLimit", limit, setLimit)} label={t("add.speedLimit")} placeholder={t("details.unlimited")} />
+            </>
+          )}
         </div>
+        <p className="hint" id={`${id}-help`}>{t(magnet ? "details.priorityHint" : "details.optionsHint")}</p>
         {showDirectConsent && (
           <div className="field">
-            <label className="check task-direct-consent" htmlFor={`${id}-direct-consent`}>
+            <label className="check">
               <input
-                id={`${id}-direct-consent`}
                 name="directConnectionAllowed"
                 type="checkbox"
                 checked={directConsent ?? !!item.directConnectionAllowed}
@@ -160,50 +210,7 @@ export default function TaskDetailsDialog({ queue, item: fallback, fileNotice, o
             </span>
           </div>
         )}
-        {!magnet && (
-          <>
-            <InputField
-              id={`${id}-connections`}
-              name="connections"
-              label={t("add.connections")}
-              hint={t("details.connectionsHint")}
-              inputMode="numeric"
-              placeholder={t("add.default")}
-              value={connections}
-              disabled={busy}
-              aria-invalid={invalid === "connections"}
-              describedBy={invalid === "connections" ? `${id}-error` : undefined}
-              onChange={(event) => {
-                setConnections(event.target.value);
-                setChanged({ ...changed, connections: true });
-                if (invalid === "connections") {
-                  setInvalid(null);
-                  setError("");
-                }
-              }}
-            />
-            <InputField
-              id={`${id}-speedLimit`}
-              name="speedLimit"
-              label={t("add.speedLimit")}
-              hint={t("details.speedHint")}
-              placeholder={t("details.unlimited")}
-              value={limit}
-              disabled={busy}
-              aria-invalid={invalid === "speedLimit"}
-              describedBy={invalid === "speedLimit" ? `${id}-error` : undefined}
-              onChange={(event) => {
-                setLimit(event.target.value);
-                setChanged({ ...changed, speedLimit: true });
-                if (invalid === "speedLimit") {
-                  setInvalid(null);
-                  setError("");
-                }
-              }}
-            />
-          </>
-        )}
-        {error && <p className="error-text" id={`${id}-error`} role="alert">{error}</p>}
+        {error && <p className="form-error" id={`${id}-error`} role="alert">{error}</p>}
       </form>
     </Modal>
   );

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/httporigin"
 	"github.com/amemiya02/nimget/internal/logging"
 	"github.com/amemiya02/nimget/internal/proptest"
@@ -144,15 +145,19 @@ func TestPropEngine_OwnershipRequiredBeforeDiscard(t *testing.T) {
 		_ = f.Close()
 
 		// Foreign identity must NEVER discard the partial file.
-		if err := removePartial(part, meta, otherID); err == nil {
+		if err := removePartial(part, meta, otherID, false); err == nil {
 			return fmt.Errorf("removePartial succeeded with foreign identity %q vs owner %q", otherID, ownerID)
+		}
+		// The owner keeps the saved bytes too where the source must be validated.
+		if err := removePartial(part, meta, ownerID, true); !errors.Is(err, download.ErrRestartRequired) {
+			return fmt.Errorf("removing saved bytes = %v; want ErrRestartRequired", err)
 		}
 		got, err := os.ReadFile(part)
 		if err != nil || !bytes.Equal(got, payload) {
-			return fmt.Errorf("partial file modified after rejected foreign discard")
+			return fmt.Errorf("partial file modified after a rejected discard")
 		}
 		// True owner cleanly discards it.
-		if err := removePartial(part, meta, ownerID); err != nil {
+		if err := removePartial(part, meta, ownerID, false); err != nil {
 			return fmt.Errorf("owner discard failed: %v", err)
 		}
 		if _, err := os.Stat(part); !errors.Is(err, os.ErrNotExist) {

@@ -7,7 +7,7 @@ const release = {
   package: { name: "NimGet-v1.5.0-windows-x64-setup.exe", digest: "sha256:" + "a".repeat(64) },
 };
 
-test("checks and queues a verified update from the main window", async ({ page }) => {
+test("checks and queues a verified update from the settings by keyboard", async ({ page }) => {
   let checks = 0;
   let requested: unknown;
   let finishCheck!: () => void;
@@ -16,7 +16,8 @@ test("checks and queues a verified update from the main window", async ({ page }
 
   await mockDesktop(page, {
     State: () => ({ version: "v1.4.1", canCheckUpdates: true }),
-    Settings: () => ({ desktop: { language: "en", checkUpdates: false } }),
+    Settings: () => ({ desktop: { language: "en", checkUpdates: false }, schedule: {} }),
+    WhenDone: () => "",
     List: () => items,
     CheckForUpdate: async () => {
       switch (++checks) {
@@ -36,17 +37,16 @@ test("checks and queues a verified update from the main window", async ({ page }
   });
 
   await page.goto("/");
-  const open = page.getByRole("button", { name: "Check for updates" });
-  await expect(open).toBeVisible({ timeout: 3000 });
-  await open.focus();
+  const open = page.getByRole("button", { name: "Settings" });
   await open.press("Enter");
-  const updates = page.getByRole("dialog", { name: "Updates" });
+  const updates = page.getByRole("dialog", { name: "Settings" });
   const check = updates.getByRole("button", { name: "Check now" });
+  await check.press("Enter");
   await expect(updates.getByRole("alert")).toContainText("Couldn’t check for updates");
-  await check.click();
+  await check.press("Enter");
   await expect(updates.getByRole("status")).toHaveText("NimGet is up to date.");
 
-  await check.click();
+  await check.press("Enter");
   await expect(check).toBeDisabled();
   await expect(check).toBeFocused();
   await expect(updates.getByText("Checking for updates…")).toBeVisible();
@@ -55,10 +55,32 @@ test("checks and queues a verified update from the main window", async ({ page }
   expect(requested).toBeUndefined();
 
   await updates.getByRole("button", { name: "Download update" }).click();
-  await expect(updates).toBeHidden();
+  // The settings stay open, so unsaved changes are not lost.
+  await expect(updates.getByRole("status")).toHaveText("Update package is in your download queue.");
+  await expect(updates.getByRole("button", { name: "Download update" })).toHaveCount(0);
+  await expect(check).toBeFocused();
+  await page.keyboard.press("Escape");
   await expect(open).toBeFocused();
   await expect(page.getByText(release.package.name, { exact: true })).toBeVisible();
   expect(requested).toBe(release.version);
+});
+
+test("a queued update leaves the focus where the user has moved it", async ({ page }) => {
+  let finish = () => {};
+  await mockDesktop(page, {
+    State: () => ({ version: "v1.4.1", canCheckUpdates: true, update: release }),
+    Settings: () => ({ desktop: { language: "en", checkUpdates: false }, schedule: {} }),
+    WhenDone: () => "",
+    DownloadUpdate: () => new Promise((resolve) => { finish = () => resolve({ id: "update" }); }),
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings" }).click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await settings.getByRole("button", { name: "Download update" }).press("Enter");
+  await settings.getByRole("button", { name: "Cancel" }).focus();
+  finish();
+  await expect(settings.getByRole("status")).toHaveText("Update package is in your download queue.");
+  await expect(settings.getByRole("button", { name: "Cancel" })).toBeFocused();
 });
 
 test("queues the offered update from the automatic notice", async ({ page }) => {
@@ -117,7 +139,6 @@ test("checks manually even when automatic checks are off and explains missing pa
   await expect(settings.getByRole("button", { name: "View release" })).toBeVisible();
   await check.click();
   await settings.getByRole("button", { name: "Download update" }).click();
-  await expect(settings).toBeHidden();
-  await expect(page.getByText("Update package is in your download queue.")).toBeVisible();
+  await expect(settings.getByText("Update package is in your download queue.")).toBeVisible();
   expect(requested).toBe(release.version);
 });

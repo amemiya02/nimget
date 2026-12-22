@@ -66,7 +66,7 @@ func TestDesktopChecksManuallyAndQueuesVerifiedUpdateOnce(t *testing.T) {
 	if err != nil || again.ID != item.ID {
 		t.Fatalf("repeated request = %+v, %v; want task %s", again, err, item.ID)
 	}
-	if items, err := d.List(); err != nil || len(items) != 1 {
+	if items, err := d.mgr.List(t.Context()); err != nil || len(items) != 1 {
 		t.Fatalf("queue = %+v, %v", items, err)
 	}
 }

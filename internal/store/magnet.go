@@ -8,29 +8,12 @@ import (
 	"github.com/amemiya02/nimget/internal/download"
 )
 
-func (s *SQLite) UpdateMagnetOwnership(ctx context.Context, owner download.Item, duplicates []download.Item) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+func (s *SQLite) UpdateMagnetTrackers(ctx context.Context, id string, trackers []string) error {
+	sealed, err := s.encodeMagnetTrackers(&download.Magnet{Trackers: trackers})
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if err := s.update(ctx, tx, owner, nil, nil, nil); err != nil {
-		return err
-	}
-	for _, item := range duplicates {
-		if err := s.update(ctx, tx, item, nil, nil, nil); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.noteWrite(true)
-	return nil
-}
-
-func (s *SQLite) UpdateMagnetTrackers(ctx context.Context, id string, trackers []string) error {
-	sealed, err := s.encodeMagnetTrackers(&download.Magnet{Trackers: trackers})
+	ctx, err = settled(ctx)
 	if err != nil {
 		return err
 	}
@@ -38,11 +21,7 @@ func (s *SQLite) UpdateMagnetTrackers(ctx context.Context, id string, trackers [
 	if err != nil {
 		return fmt.Errorf("update magnet tracker hints for %s: %w", id, err)
 	}
-	if err := affected(result, id); err != nil {
-		return err
-	}
-	s.noteWrite(false)
-	return nil
+	return affected(result, id)
 }
 
 type magnetState struct {
@@ -99,9 +78,10 @@ func (s *SQLite) UpdateMagnetCheckpoint(ctx context.Context, item download.Item)
 	if item.Magnet != nil {
 		metadata = item.Magnet.Metadata
 	}
-	if err := s.update(ctx, conn, item, nil, nil, metadata); err != nil {
+	stmt, err := conn.PrepareContext(ctx, updateDownloadSQL)
+	if err != nil {
 		return err
 	}
-	s.noteWrite(true)
-	return nil
+	defer stmt.Close()
+	return s.update(ctx, stmt, item, nil, metadata)
 }

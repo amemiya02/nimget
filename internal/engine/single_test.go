@@ -3,10 +3,13 @@ package engine
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,5 +167,58 @@ func TestFullProbeResponseOwnership(t *testing.T) {
 				t.Fatal("unused probe body was read")
 			}
 		})
+	}
+}
+
+// A probe that cannot learn the size leaves the download to a plain GET.
+func TestProbeWithoutSizeFallsBackToSingleStream(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status       int
+		contentRange string
+	}{
+		"unknown total":             {http.StatusPartialContent, "bytes 0-0/*"},
+		"416 without Content-Range": {http.StatusRequestedRangeNotSatisfiable, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := []byte("complete body")
+			srv := &fileServer{data: data, noRanges: true}
+			srv.fault = func(w http.ResponseWriter, r *http.Request, _, _, _ int64) bool {
+				if r.Header.Get("Range") == "" {
+					return false
+				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+				}
+				w.WriteHeader(tc.status)
+				return true
+			}
+			server := srv.start(t)
+			dest := filepath.Join(t.TempDir(), "out.bin")
+			if err := run(t, testConfig(), server.URL, dest); err != nil {
+				t.Fatal(err)
+			}
+			requireFile(t, dest, data)
+		})
+	}
+}
+
+func TestSmallFileReusesTheProbeConnection(t *testing.T) {
+	data := randomData(t, 300<<10)
+	var opened atomic.Int64
+	server := httptest.NewUnstartedServer(&fileServer{data: data, etag: `"v1"`})
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+	dest := filepath.Join(t.TempDir(), "out.bin")
+	if err := run(t, testConfig(), server.URL, dest); err != nil {
+		t.Fatal(err)
+	}
+	requireFile(t, dest, data)
+	if got := opened.Load(); got != 1 {
+		t.Fatalf("opened %d connections for a file too small to split; want 1", got)
 	}
 }

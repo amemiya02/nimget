@@ -33,7 +33,7 @@ test("checks completed files on load, on focus, and while browsing", async ({ pa
   await expect(open).toHaveCount(0);
   await expect(row.getByRole("button", { name: "Convert to MP4 for video.ts" })).toHaveCount(0);
   await row.press("Enter");
-  await expect(page.locator(".toast")).toHaveText("File missing");
+  await expect(page.getByRole("region", { name: "Notifications" }).getByRole("alert")).toHaveText("File missing");
   expect(opens).toBe(0);
   await reveal.click();
   await expect.poll(() => reveals).toBe(1);

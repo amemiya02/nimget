@@ -198,7 +198,7 @@ func (d *Desktop) WhenDone() string {
 func (d *Desktop) PerformWhenDone(action string) error {
 	// Downloads may have been added during the countdown.
 	pending, err := withManager(d, func(m *manager.Manager) (bool, error) {
-		return m.HasPending(context.Background())
+		return m.HasPending(), nil
 	})
 	if err != nil {
 		return err
@@ -235,11 +235,7 @@ func (d *Desktop) afterStop(item download.Item) {
 		}
 	}
 	action := d.WhenDone()
-	if action == "" {
-		return
-	}
-	pending, err := d.mgr.HasPending(context.Background())
-	if err != nil || pending {
+	if action == "" || d.mgr.HasPending() {
 		return
 	}
 	d.show()
@@ -255,13 +251,3 @@ var passiveTypes = map[string]bool{
 }
 
 func passive(path string) bool { return passiveTypes[strings.ToLower(filepath.Ext(path))] }
-
-// drained reports that no download is waiting or running.
-func drained(items []download.Item) bool {
-	for _, item := range items {
-		if item.Status == download.StatusQueued || item.Status == download.StatusRunning {
-			return false
-		}
-	}
-	return true
-}

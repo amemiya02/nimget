@@ -1,12 +1,14 @@
-// Package client implements the thin JSON client used by CLI and GUI surfaces.
+// Package client implements the CLI's thin JSON client for the service API.
 package client
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -95,12 +97,22 @@ func (c *Client) do(ctx context.Context, method, path string, body any, wantStat
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return fmt.Errorf("no nimget service at %s (%w); start it with 'nimget service' or open the desktop app", c.baseURL, op.Err)
+	}
 	if err != nil {
 		return fmt.Errorf("request service: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != wantStatus {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var reply struct {
+			Error struct{ Code, Message string }
+		}
+		if json.Unmarshal(data, &reply) == nil && reply.Error.Message != "" {
+			return fmt.Errorf("%s (%s, %s)", reply.Error.Message, resp.Status, reply.Error.Code)
+		}
 		return fmt.Errorf("service returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(data)))
 	}
 	if output != nil {

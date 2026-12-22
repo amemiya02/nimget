@@ -1,32 +1,19 @@
 package manager
 
-import (
-	"context"
+import "github.com/amemiya02/nimget/internal/download"
 
-	"github.com/amemiya02/nimget/internal/download"
-)
-
-func magnetProxyBlocked(item download.Item, proxyEffective bool) bool {
-	return proxyEffective && item.SourceKind == download.SourceMagnet && !item.DirectConnectionAllowed
+// proxied is only called for a magnet that lacks consent, because finding the
+// system proxy is not free.
+func magnetProxyBlocked(item download.Item, proxied func() bool) bool {
+	return item.SourceKind == download.SourceMagnet && !item.DirectConnectionAllowed && proxied()
 }
 
-func queuedMagnetPhase(item download.Item, proxyEffective bool) download.Phase {
+func queuedMagnetPhase(item download.Item, proxied func() bool) download.Phase {
 	if item.SourceKind != download.SourceMagnet || item.Status != download.StatusQueued {
 		return item.Phase
 	}
-	if magnetProxyBlocked(item, proxyEffective) && !hasMagnetPublication(item) {
+	if !hasMagnetPublication(item) && magnetProxyBlocked(item, proxied) {
 		return download.PhaseProxyBlocked
 	}
 	return ""
-}
-
-func waitForCheckpoints(ctx context.Context, checkpoints ...<-chan struct{}) error {
-	for _, done := range checkpoints {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
 }
