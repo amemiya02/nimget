@@ -55,9 +55,10 @@ type rangedRun struct {
 // quietTime is what the server asked for with its last Retry-After header.
 type quietTime struct {
 	sync.Mutex
-	since, until time.Time
-	completed    int64 // bytes of the download by then
-	rounds       int   // of waiting without a byte
+	until     time.Time
+	completed int64        // bytes of the download by then
+	rounds    int          // of waiting without a byte
+	refusals  atomic.Int64 // orders events that one tick of the clock cannot
 }
 
 // refused records an answer with Retry-After. It reports whether the server
@@ -70,21 +71,23 @@ func (r *rangedRun) refused(wait time.Duration) bool {
 	if completed > q.completed {
 		q.rounds = 0
 	}
-	if q.rounds == 0 || now.After(q.until) {
+	if q.rounds == 0 || !now.Before(q.until) {
 		q.rounds++
 	}
-	q.since, q.until, q.completed = now, now.Add(wait), completed
+	q.until, q.completed = now.Add(wait), completed
+	q.refusals.Add(1)
 	return q.rounds >= r.job.engine.cfg.MaxAttempts
 }
 
 // keepQuiet holds a connection back for as long as the server asked, unless
-// the server has sent it data since.
-func (r *rangedRun) keepQuiet(ctx context.Context, served time.Time) error {
+// the server has sent it data since: served is the number of refusals there
+// were by then.
+func (r *rangedRun) keepQuiet(ctx context.Context, served int64) error {
 	for {
 		r.quiet.Lock()
-		since, wait := r.quiet.since, time.Until(r.quiet.until)
+		refusals, wait := r.quiet.refusals.Load(), time.Until(r.quiet.until)
 		r.quiet.Unlock()
-		if wait <= 0 || served.After(since) {
+		if wait <= 0 || served == refusals {
 			return nil
 		}
 		if err := transfer.Sleep(ctx, wait); err != nil {
@@ -373,7 +376,7 @@ func (r *rangedRun) worker(ctx context.Context, stop context.CancelCauseFunc) {
 	defer transfer.PutBuffer(bufPtr)
 	buf := *bufPtr
 	failures := 0
-	var served time.Time // when this connection last received data
+	served := int64(-1) // refusals there were when this connection last received data
 	for ctx.Err() == nil {
 		// Idle connections take over a failed range at once, but not one after
 		// another when the server asked for quiet.
@@ -396,7 +399,7 @@ func (r *rangedRun) worker(ctx context.Context, stop context.CancelCauseFunc) {
 			exhausted = wait > 0 && r.refused(min(wait, transfer.MaxRetryAfter))
 		}
 		if progressed {
-			served = time.Now()
+			served = r.quiet.refusals.Load()
 		}
 		r.sched.release(seg)                                  // also wakes the idle connections, before any return
 		exhausted = exhausted && len(r.sched.segments()) == 0 // the server may still serve the others

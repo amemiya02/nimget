@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -337,14 +338,34 @@ func TestQuietRoundsStartAgainWithProgress(t *testing.T) {
 	if r.refused(time.Hour) || r.refused(time.Hour) {
 		t.Fatal("several refusals in one quiet period counted as several rounds")
 	}
-	if err := r.keepQuiet(t.Context(), time.Now()); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if err := r.keepQuiet(ctx, time.Time{}); err == nil {
+	refusals := r.quiet.refusals.Load()
+	if err := r.keepQuiet(ctx, refusals); err != nil {
+		t.Fatalf("a connection served since the last refusal had to wait: %v", err)
+	}
+	if err := r.keepQuiet(ctx, refusals-1); err == nil {
 		t.Fatal("a connection that was not served since ignored the quiet period")
 	}
+}
+
+// On a coarse clock a connection wakes, asks, and is refused again at the very
+// moment the quiet period ends. Each of these is a round.
+func TestQuietRoundsCountAtTheMomentTheyEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &rangedRun{job: &job{engine: &Engine{cfg: Config{MaxAttempts: 3}}, progress: &progressReporter{}}}
+		for round := range 2 {
+			if r.refused(time.Second) {
+				t.Fatalf("gave up in round %d of 3", round+1)
+			}
+			if err := r.keepQuiet(t.Context(), -1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !r.refused(time.Second) {
+			t.Fatal("went on after three rounds without a byte")
+		}
+	})
 }
 
 // A connection that runs out of work stays available: it takes over the range
