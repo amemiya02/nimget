@@ -57,7 +57,7 @@ export async function sha256Hex(value) {
 }
 
 export async function updateHandoffBadge(result, badge) {
-  await chrome.action.setBadgeBackgroundColor({ color: badge === "✓" ? "#0d7a6b" : "#b92c2c" });
+  await chrome.action.setBadgeBackgroundColor({ color: badge === "✓" ? "#1266db" : "#b92c2c" });
   await chrome.action.setBadgeText({ text: badge });
   await chrome.action.setTitle({ title: chrome.i18n.getMessage(result) });
 }

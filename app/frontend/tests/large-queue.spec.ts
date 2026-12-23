@@ -158,7 +158,7 @@ test("preserves keyboard focus when a dark Chinese queue loses its last row", as
     List: () => items,
   });
   await page.goto("/");
-  await expect(page.getByText("51 项", { exact: true })).toHaveCSS("color", "rgb(145, 150, 160)");
+  await expect(page.getByText("51 项", { exact: true })).toHaveCSS("color", "rgb(152, 163, 181)");
   const last = page.getByRole("listitem").filter({ hasText: "task-0051.zip" });
   await page.getByRole("listitem").first().focus();
   await page.keyboard.press("End");

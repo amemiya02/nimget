@@ -1,11 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
   <title id="title">NimGet menu bar glyph</title>
-  <!-- macOS menu bar template image: pure black silhouette (only alpha matters).
-       Uses widened 45-degree negative-space chevron for 18-22 pt crispness.
-       Render: 88x88 PNG -> ../icons/tray-template.png -->
-  <g id="symbol" fill="#000000">
-    <path d="M 50 28 H 156 L 216 88 V 112 L 128 200 L 40 112 V 38 A 10 10 0 0 1 50 28 Z"/>
-    <path d="M 40 156 L 112 228 H 50 A 10 10 0 0 1 40 218 Z"/>
-    <path d="M 216 156 V 218 A 10 10 0 0 1 206 228 H 144 Z"/>
+  <!-- macOS menu bar template image: only alpha matters. The eye is a hole and the bill is
+       set apart so both survive at 18-22 pt. Render: 88x88 PNG -> ../icons/tray-template.png -->
+  <g id="symbol">
+    <path fill="#000000" d="M 24.93 31.86 C 75.11 26.31 136.85 34.55 176.43 77.05 C 202.39 104.88 203.01 138.29 190.41 160.62 L 162.83 183.76 C 134.96 194.09 103.05 185.62 82.72 158.29 C 53.4 120.24 38.39 72.79 24.93 31.86 Z M 151.14 134.82 A 18.5 18.5 0 1 0 179.49 111.04 A 18.5 18.5 0 1 0 151.14 134.82 Z"/>
+    <path fill="#000000" d="M 169.02 194.23 L 200.04 168.2 L 237.93 242.14 Z"/>
   </g>
 </svg>

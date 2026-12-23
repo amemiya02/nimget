@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
-  <title id="title">NimGet symbol — small-size optical cut</title>
-  <g id="symbol" fill="#0D7A6B">
-    <path d="M 40 20 H 164 L 228 84 V 110 L 128 210 L 28 110 V 32 A 12 12 0 0 1 40 20 Z"/>
-    <path d="M 28 158 L 106 236 H 40 A 12 12 0 0 1 28 224 Z"/>
-    <path d="M 228 158 V 224 A 12 12 0 0 1 216 236 H 150 Z"/>
+  <title id="title">NimGet symbol (small sizes)</title>
+  <g id="symbol">
+    <path fill="#1266DB" d="M 22.87 29.94 C 74.05 24.28 137.03 32.68 177.4 76.04 C 203.87 104.42 204.51 138.5 191.66 161.27 L 168.22 180.94 C 144.46 146.28 100.24 122.14 51.44 88.49 L 39.92 79.52 C 33.53 62.62 28.09 45.8 22.87 29.94 Z"/>
+    <path fill="#FF8534" d="M 39.92 79.52 C 50.34 107.08 63.28 134.83 81.82 158.9 C 102.55 186.78 135.1 195.42 163.53 184.87 L 176.03 174.38 C 158.05 148.19 117.43 107.71 39.92 79.52 Z"/>
+    <path fill="#0B1F3F" d="M 155.03 182.68 L 192.54 151.21 L 240.91 243.77 Z"/>
+    <path fill="#FFFFFF" d="M 152.78 133.97 A 20.4 20.4 0 1 1 184.03 107.75 A 20.4 20.4 0 1 1 152.78 133.97 Z"/>
   </g>
 </svg>

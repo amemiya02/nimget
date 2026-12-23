@@ -2,19 +2,19 @@
    tokens (app/frontend/src/styles.css). */
 :root {
   color-scheme: light dark;
-  --page: light-dark(#fbfaf9, #18191c);
-  --raised: light-dark(#ffffff, #222429);
-  --hover: light-dark(#f3f2ef, #1f2124);
-  --line: light-dark(#e7e5e0, #2a2c31);
-  --line-strong: light-dark(#88847b, #767a83);
-  --ink: light-dark(#1b1a18, #eceded);
-  --ink-2: light-dark(#55524c, #a8abb1);
-  --ink-3: light-dark(#6a675f, #9196a0);
-  --accent: light-dark(#0d7a6b, #12806f);
-  --accent-hover: light-dark(#0a665a, #0f7060);
+  --page: light-dark(#fcfdfe, #131923);
+  --raised: light-dark(#ffffff, #1d2531);
+  --hover: light-dark(#f1f4f8, #1a212d);
+  --line: light-dark(#e2e6ec, #263040);
+  --line-strong: light-dark(#7d8694, #7886a0);
+  --ink: light-dark(#131a24, #e9edf3);
+  --ink-2: light-dark(#4a5463, #a9b3c2);
+  --ink-3: light-dark(#5a6474, #98a3b5);
+  --accent: #1266db;
+  --accent-hover: light-dark(#0f56bb, #0f5ac3);
   --on-accent: #ffffff;
-  --accent-ink: light-dark(#0a6558, #5fcfbb);
-  --accent-tint: light-dark(#e3f0ed, #17302c);
+  --accent-ink: light-dark(#0b52b8, #7db6ff);
+  --accent-tint: light-dark(#e2edfc, #152a45);
   --danger: light-dark(#b92c2c, #ff8a80);
   --warn: light-dark(#8a5200, #e9b04f);
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace;

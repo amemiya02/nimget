@@ -22,22 +22,22 @@ has no `light-dark()`. `tests/styles.spec.ts` checks the contrast of the pairs i
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| `--rail` | `#f3f2ef` | `#131416` | sidebar; `--rail-glass` is its translucent form on macOS |
-| `--page` | `#fbfaf9` | `#18191c` | content |
-| `--raised` | `#ffffff` | `#222429` | dialogs, menus, notices, fields, buttons |
-| `--hover` | `#f3f2ef` | `#1f2124` | hovered row, opaque because the row actions sit on it |
-| `--selected` | `#e3efec` | `#1c312d` | current or selected row, filter, tab, menu entry |
-| `--line` | `#e7e5e0` | `#2a2c31` | hairlines, progress track |
-| `--line-button` | `#c9c8c4` | `#484b52` | button border |
-| `--line-strong` | `#88847b` | `#767a83` | outline of fields and checkboxes, at least 3:1 |
-| `--ink` | `#1b1a18` | `#eceded` | primary text |
-| `--ink-2` | `#55524c` | `#a8abb1` | secondary text, icons |
-| `--ink-3` | `#6a675f` | `#9196a0` | labels, hints, progress that does not move |
-| `--accent` | `#0d7a6b` | `#12806f` | fill of the primary button, switch and checkbox |
-| `--accent-hover` | `#0a665a` | `#0f7060` | hovered primary button |
+| `--rail` | `#f1f4f8` | `#0e131b` | sidebar; `--rail-glass` is its translucent form on macOS |
+| `--page` | `#fcfdfe` | `#131923` | content |
+| `--raised` | `#ffffff` | `#1d2531` | dialogs, menus, notices, fields, buttons |
+| `--hover` | `#f1f4f8` | `#1a212d` | hovered row, opaque because the row actions sit on it |
+| `--selected` | `#dfebfb` | `#17304f` | current or selected row, filter, tab, menu entry |
+| `--line` | `#e2e6ec` | `#263040` | hairlines, progress track |
+| `--line-button` | `#c3c9d2` | `#435064` | button border |
+| `--line-strong` | `#7d8694` | `#7886a0` | outline of fields and checkboxes, at least 3:1 |
+| `--ink` | `#131a24` | `#e9edf3` | primary text |
+| `--ink-2` | `#4a5463` | `#a9b3c2` | secondary text, icons |
+| `--ink-3` | `#5a6474` | `#98a3b5` | labels, hints, progress that does not move |
+| `--accent` | `#1266db` | `#1266db` | fill of the primary button, switch and checkbox |
+| `--accent-hover` | `#0f56bb` | `#0f5ac3` | hovered primary button |
 | `--on-accent` | `#ffffff` | `#ffffff` | text on `--accent` and `--danger-fill` |
-| `--accent-ink` | `#0a6558` | `#5fcfbb` | focus outline, running progress, graph, text actions |
-| `--accent-tint` | `#e3f0ed` | `#17302c` | update banner, information line, graph area |
+| `--accent-ink` | `#0b52b8` | `#7db6ff` | focus outline, running progress, graph, text actions |
+| `--accent-tint` | `#e2edfc` | `#152a45` | update banner, information line, graph area |
 | `--danger` | `#b92c2c` | `#ff8a80` | failure text and icons |
 | `--danger-fill` | `#b92c2c` | `#b73a34` | destructive button |
 | `--danger-tint` | `#fbeceb` | `#3a2020` | hovered destructive menu entry |
