@@ -12,7 +12,8 @@ export type Notice = {
   detail?: string;
   action?: { label: string; opensDialog?: boolean; run: () => void };
 };
-export type Notify = (notice: Omit<Notice, "id">) => void;
+/** Notify shows a notice and returns its id. */
+export type Notify = (notice: Omit<Notice, "id">) => number;
 
 const visibleMs = 4000;
 const maxMessages = 3; // one clipboard offer can stand beside them
@@ -22,19 +23,23 @@ let lastID = 0;
 export function useNotices() {
   const [notices, setNotices] = useState<Notice[]>([]);
   const dismiss = useCallback((id: number) => setNotices((list) => list.filter((notice) => notice.id !== id)), []);
-  const notify: Notify = useCallback((notice) => setNotices((list) => {
-    // A newer clipboard offer replaces the old one, and so does a repeated message. Two reports
-    // with the same words can still have different details.
-    const next = list.filter((old) => notice.kind === "offer" ? old.kind !== "offer" : old.text !== notice.text || old.action);
-    const messages = next.filter((old) => old.kind !== "offer");
-    if (notice.kind !== "offer" && messages.length >= maxMessages) {
-      // Only a newer error may push out an error that was not dismissed.
-      const oldest = messages.find((old) => old.kind === "ok") ?? (notice.kind === "error" ? messages[0] : undefined);
-      if (!oldest) return next;
-      next.splice(next.indexOf(oldest), 1);
-    }
-    return [...next, { ...notice, id: ++lastID }];
-  }), []);
+  const notify: Notify = useCallback((notice) => {
+    const id = ++lastID;
+    setNotices((list) => {
+      // A newer clipboard offer replaces the old one, and so does a repeated message. Two reports
+      // with the same words can still have different details.
+      const next = list.filter((old) => notice.kind === "offer" ? old.kind !== "offer" : old.text !== notice.text || old.action);
+      const messages = next.filter((old) => old.kind !== "offer");
+      if (notice.kind !== "offer" && messages.length >= maxMessages) {
+        // Only a newer error may push out an error that was not dismissed.
+        const oldest = messages.find((old) => old.kind === "ok") ?? (notice.kind === "error" ? messages[0] : undefined);
+        if (!oldest) return next;
+        next.splice(next.indexOf(oldest), 1);
+      }
+      return [...next, { ...notice, id }];
+    });
+    return id;
+  }, []);
   const fail = useCallback((err: unknown) => notify({ kind: "error", text: message(err) }), [notify]);
   return { notices, notify, dismiss, fail };
 }

@@ -41,7 +41,7 @@ test("selects tasks by keyboard and reports applied, failed, and ineligible outc
   const queued = page.getByRole("checkbox", { name: "Select queued.zip", exact: true });
   await queued.press("Space");
   await expect(queued).toBeChecked();
-  const selectAll = page.getByRole("checkbox", { name: "Select all visible tasks" });
+  const selectAll = page.getByRole("checkbox", { name: "Select all matching tasks" });
   await expect(selectAll).toHaveJSProperty("indeterminate", true);
   await selectAll.press("Space");
   await expect(selectAll).toBeChecked();
@@ -78,7 +78,7 @@ test("scopes selection to the current filters and drops rows that leave the view
     },
   });
   await page.goto("/");
-  const selectAll = page.getByRole("checkbox", { name: "Select all visible tasks" });
+  const selectAll = page.getByRole("checkbox", { name: "Select all matching tasks" });
   await selectAll.check();
   await page.getByRole("textbox").fill("paused.zip");
   await expect(selectAll).not.toBeChecked();
@@ -137,7 +137,7 @@ test("requires an explicit record-only or file deletion choice and refreshes par
   expect(actions).toEqual([["remove-records", ["record"]]]);
 
   // A running download can be removed too: the service stops it first.
-  await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
+  await page.getByRole("checkbox", { name: "Select all matching tasks" }).check();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   await expect(dialog).toContainText("3 of 3 selected tasks");
   await dialog.getByRole("button", { name: "Remove records and delete files" }).click();
@@ -180,7 +180,7 @@ test("keeps removal scoped to tasks still visible and eligible after confirmatio
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Active/ }).click();
-  await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
+  await page.getByRole("checkbox", { name: "Select all matching tasks" }).check();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Remove selected downloads?" });
 
@@ -210,7 +210,7 @@ test("shows successful deletion as a notification that leaves unless it is in us
     },
   });
   await page.goto("/");
-  await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
+  await page.getByRole("checkbox", { name: "Select all matching tasks" }).check();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   await page.getByRole("button", { name: "Remove records and delete files" }).click();
 
@@ -236,7 +236,7 @@ test("keeps unconfirmed deletion outcomes available after a request error", asyn
     ApplyTaskAction: () => { throw new Error("Response unavailable"); },
   });
   await page.goto("/");
-  await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
+  await page.getByRole("checkbox", { name: "Select all matching tasks" }).check();
   await page.getByRole("button", { name: "Remove", exact: true }).click();
   await page.getByRole("button", { name: "Remove records and delete files" }).click();
 

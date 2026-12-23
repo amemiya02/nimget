@@ -15,6 +15,7 @@ import type * as update$0 from "../../../../amemiya02/nimget/internal/update/mod
 declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
+            "batch": number;
             "clipboard": string;
             "download": download$0.Event;
             "menu": string;

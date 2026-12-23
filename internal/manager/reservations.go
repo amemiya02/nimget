@@ -12,34 +12,15 @@ import (
 type reservations struct {
 	owners map[string][]string  // folded path -> download IDs
 	paths  map[string][2]string // download ID -> its folded raw and resolved path
+	// children counts the owned paths and the folders with children in a folder.
+	children map[string]int
 }
 
 func newReservations() *reservations {
-	return &reservations{owners: make(map[string][]string), paths: make(map[string][2]string)}
+	return &reservations{owners: make(map[string][]string), paths: make(map[string][2]string), children: make(map[string]int)}
 }
 
-// resolveDir follows the symlinks in dir; an unresolvable one stands for itself.
-func resolveDir(dir string) string {
-	if real, err := resolveExisting(dir); err == nil {
-		return real
-	}
-	return dir
-}
-
-// resolveDirs is resolveDir with a memory, for one pass over many paths.
-func resolveDirs() func(string) string {
-	seen := make(map[string]string)
-	return func(dir string) string {
-		real, ok := seen[dir]
-		if !ok {
-			real = resolveDir(dir)
-			seen[dir] = real
-		}
-		return real
-	}
-}
-
-func (r *reservations) set(id, dest string, resolve func(string) string) {
+func (r *reservations) set(id, dest string, f *folders) {
 	if dest == "" {
 		r.remove(id)
 		return
@@ -50,10 +31,34 @@ func (r *reservations) set(id, dest string, resolve func(string) string) {
 		return
 	}
 	r.remove(id)
-	own := [2]string{raw, foldCase(filepath.Join(resolve(filepath.Dir(dest)), filepath.Base(dest)))}
+	own := [2]string{raw, foldCase(filepath.Join(f.orSelf(filepath.Dir(dest)), filepath.Base(dest)))}
 	r.paths[id] = own
 	for _, path := range distinct(own) {
 		r.owners[path] = append(r.owners[path], id)
+		if len(r.owners[path]) == 1 {
+			r.count(path, 1)
+		}
+	}
+}
+
+// count adds path to the children of its folder, or takes it out, and does the
+// same for every folder above that gains its first child or loses its last.
+func (r *reservations) count(path string, change int) {
+	for {
+		dir := filepath.Dir(path)
+		if dir == path {
+			return
+		}
+		before := r.children[dir]
+		if after := before + change; after != 0 {
+			r.children[dir] = after
+			if before != 0 {
+				return
+			}
+		} else {
+			delete(r.children, dir)
+		}
+		path = dir
 	}
 }
 
@@ -67,6 +72,7 @@ func (r *reservations) remove(id string) {
 		ids := r.owners[path]
 		if len(ids) == 1 {
 			delete(r.owners, path)
+			r.count(path, -1)
 			continue
 		}
 		at := slices.Index(ids, id)
@@ -125,8 +131,9 @@ func (r *reservations) owner(dest, realDir, exclude string) string {
 			}
 		}
 	}
-	// ponytail: a scan over all downloads, reached a few times per Add; index
-	// the parent folders if queues grow far beyond 10,000 entries.
+	if r.children[own[0]] == 0 && r.children[own[1]] == 0 {
+		return ""
+	}
 	inside := [2]string{own[0] + string(filepath.Separator), own[1] + string(filepath.Separator)}
 	for id, other := range r.paths {
 		if id != exclude && (strings.HasPrefix(other[0], inside[0]) || strings.HasPrefix(other[1], inside[1])) {
@@ -137,7 +144,7 @@ func (r *reservations) owner(dest, realDir, exclude string) string {
 }
 
 // freeName picks a name in dir that neither a download nor a file on disk uses.
-func (r *reservations) freeName(dir, name, exclude string) (string, error) {
-	realDir := resolveDir(dir)
+// realDir is dir with its symlinks resolved.
+func (r *reservations) freeName(dir, realDir, name, exclude string) (string, error) {
 	return freeName(dir, name, func(dest string) bool { return r.owner(dest, realDir, exclude) != "" })
 }

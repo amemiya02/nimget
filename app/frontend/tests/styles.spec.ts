@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 
 const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 const themes = { light: ":root {", dark: ':root[data-resolved-theme="dark"] {' };
@@ -52,6 +52,21 @@ for (const [theme, selector] of Object.entries(themes)) {
 test("colours exist only in the token blocks", () => {
   const rest = Object.values(themes).reduce((text, selector) => text.replace(block(selector), ""), css);
   expect(rest.match(/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix)\(|:\s*(?:white|black)\b/gi) ?? []).toEqual([]);
+});
+
+test("every token, style class and text is in use", () => {
+  const folder = new URL("../src/", import.meta.url);
+  const read = (name: string) => readFileSync(new URL(name, folder), "utf8");
+  const code = readdirSync(folder).filter((name) => /\.tsx?$/.test(name) && name !== "i18n.tsx").map(read).join("\n");
+  const unused = [
+    ...[...css.matchAll(/^\s*(--[\w-]+):/gm)].map((match) => match[1]).filter((token) => !token.startsWith("--wails-") && !css.includes(`var(${token}`)),
+    ...[...css.replace(/url\([^)]*\)/g, "").matchAll(/\.([a-z][\w-]*)/gi)].map((match) => match[1])
+      .filter((name) => name !== "mac" && !new RegExp(`["\`\\s]${name}["\`\\s]`).test(code)),
+    // A template such as `status.${status}` uses every text below its prefix.
+    ...[...read("i18n.tsx").matchAll(/^ {2}"([\w.-]+)":/gm)].map((match) => match[1])
+      .filter((key) => !code.includes(`"${key}"`) && !code.includes(`\`${key.slice(0, key.lastIndexOf(".") + 1)}\${`)),
+  ];
+  expect([...new Set(unused)]).toEqual([]);
 });
 
 test("both themes define the same tokens", () => {

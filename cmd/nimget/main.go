@@ -10,11 +10,13 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,6 +31,7 @@ import (
 	"github.com/amemiya02/nimget/internal/logging"
 	"github.com/amemiya02/nimget/internal/magnet"
 	"github.com/amemiya02/nimget/internal/netproxy"
+	"github.com/amemiya02/nimget/internal/power"
 	"github.com/amemiya02/nimget/internal/queuefile"
 	"github.com/amemiya02/nimget/internal/service"
 	"github.com/amemiya02/nimget/internal/settings"
@@ -224,11 +227,12 @@ func newAddCommand(cfg *cliConfig) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return addAll(cmd, c, urls, func(u string) download.Request {
-				r := req
-				r.URL = u
-				return r
-			})
+			reqs := make([]download.Request, len(urls))
+			for i, u := range urls {
+				reqs[i] = req
+				reqs[i].URL = u
+			}
+			return addAll(cmd, c, reqs, nil, func(item download.Item) error { return writeJSON(cmd, item) })
 		},
 	}
 	cmd.Flags().BoolVar(&isBatch, "batch", false, "treat URL as a pattern: [1-10], [01-10], [a-z], [0-100:5], {a,b}")
@@ -241,29 +245,81 @@ func newAddCommand(cfg *cliConfig) *cobra.Command {
 	return cmd
 }
 
-// addAll queues every request, reports each result, and fails if any failed.
-func addAll[T any](cmd *cobra.Command, c *client.Client, inputs []T, request func(T) download.Request) error {
-	failed := 0
-	for i, in := range inputs {
-		req := request(in)
-		item, err := c.Add(cmd.Context(), req)
+// addAll queues reqs except the skipped ones and calls added for every item. It
+// lists the entries that were not added, without their links, which may contain
+// secrets, and fails if there are any.
+func addAll(cmd *cobra.Command, c *client.Client, reqs []download.Request, skipped map[int]bool, added func(download.Item) error) error {
+	// A call of this size shows progress and stays well below the limit of the
+	// service, 16 MiB. One request has at most 1 MiB there.
+	const perCall, callBytes = 500, 8 << 20
+	var unsent []int
+	for i := range reqs {
+		if !skipped[i] {
+			unsent = append(unsent, i)
+		}
+	}
+	refused := slices.Collect(maps.Keys(skipped))
+	var failure error
+	for failure == nil && len(unsent) > 0 {
+		var call []download.Request
+		size := 0
+		for _, entry := range unsent[:min(perCall, len(unsent))] {
+			data, err := json.Marshal(reqs[entry])
+			if err != nil {
+				return err
+			}
+			if size += len(data) + 1; size > callBytes && len(call) > 0 {
+				break
+			}
+			call = append(call, reqs[entry])
+		}
+		sent := unsent[:len(call)]
+		items, err := c.AddAll(cmd.Context(), call)
+		if errors.Is(err, client.ErrNoReply) {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Entries %s: May have been added. Check the queue before adding them again.\n", ranges(sent))
+		}
 		if err != nil {
-			failed++
-			reportRejectedEntry(cmd, i)
-			continue
+			failure = err
+			if !errors.Is(err, client.ErrNoReply) {
+				break
+			}
 		}
-		if err := writeJSON(cmd, item); err != nil {
-			return err
+		unsent = unsent[len(sent):]
+		for i, item := range items {
+			if item.ID == "" {
+				refused = append(refused, sent[i])
+			} else if err := added(item); err != nil {
+				failure = err
+			}
 		}
 	}
-	if failed > 0 {
-		return fmt.Errorf("%d of %d downloads were not added", failed, len(inputs))
+	if len(unsent) > 0 {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Entries %s: Not sent.\n", ranges(unsent))
 	}
-	return nil
+	slices.Sort(refused)
+	for _, entry := range refused {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Entry %d: Check the link, destination, and download options.\n", entry+1)
+	}
+	if failure == nil && len(refused) > 0 {
+		failure = fmt.Errorf("%d of %d downloads were not added", len(refused), len(reqs))
+	}
+	return failure
 }
 
-func reportRejectedEntry(cmd *cobra.Command, index int) {
-	fmt.Fprintf(cmd.ErrOrStderr(), "Entry %d: Check the link, destination, and download options.\n", index+1)
+// ranges writes ascending indexes as entry numbers, such as "1-4, 6".
+func ranges(indexes []int) string {
+	var parts []string
+	for i := 0; i < len(indexes); {
+		first := i
+		for i++; i < len(indexes) && indexes[i] == indexes[i-1]+1; i++ {
+		}
+		part := strconv.Itoa(indexes[first] + 1)
+		if i-first > 1 {
+			part += "-" + strconv.Itoa(indexes[i-1]+1)
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func newExportCommand(cfg *cliConfig) *cobra.Command {
@@ -338,23 +394,16 @@ func newImportCommand(cfg *cliConfig) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			failed := 0
+			magnets := make(map[int]bool) // a queue file holds web downloads only
 			for i, req := range reqs {
-				if !magnet.IsLink(strings.TrimSpace(req.URL)) {
-					if _, err := c.Add(cmd.Context(), req); err == nil {
-						continue
-					}
+				if magnet.IsLink(strings.TrimSpace(req.URL)) {
+					magnets[i] = true
 				}
-				failed++
-				reportRejectedEntry(cmd, i)
 			}
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Added %d of %d downloads.\n", len(reqs)-failed, len(reqs)); err != nil {
-				return err
-			}
-			if failed > 0 {
-				return fmt.Errorf("%d of %d downloads were not added", failed, len(reqs))
-			}
-			return nil
+			count := 0
+			err = addAll(cmd, c, reqs, magnets, func(download.Item) error { count++; return nil })
+			_, printErr := fmt.Fprintf(cmd.OutOrStdout(), "Added %d of %d downloads.\n", count, len(reqs))
+			return errors.Join(err, printErr)
 		},
 	}
 	cmd.Flags().BoolVar(&allowLegacyURLs, "allow-legacy-urls", false, "import an older queue file after reviewing its source URLs")
@@ -628,6 +677,9 @@ func newDownloadCommand() *cobra.Command {
 			})
 			if err != nil {
 				return err
+			}
+			if maySleep, err := power.KeepAwake("NimGet is downloading"); err == nil {
+				defer maySleep()
 			}
 			var lastLineLen int
 			err = e.Download(cmd.Context(), args[0], args[1], func(p engine.Progress) {

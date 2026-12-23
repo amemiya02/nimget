@@ -31,9 +31,19 @@ export function Add(req: download$0.Request): $CancellablePromise<download$0.Ite
     });
 }
 
+/**
+ * AddAll queues reqs in their order. It returns why each one was refused, or
+ * "" for one that was added, and emits the number of outcomes known so far.
+ */
+export function AddAll(reqs: download$0.Request[]): $CancellablePromise<string[]> {
+    return $Call.ByID(2087602218, reqs).then(($result: any) => {
+        return $$createType1($result);
+    });
+}
+
 export function ApplyTaskAction(action: download$0.TaskAction, ids: string[]): $CancellablePromise<download$0.TaskActionResult[]> {
     return $Call.ByID(3020296759, action, ids).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType3($result);
     });
 }
 
@@ -60,7 +70,7 @@ export function CanConvert(): $CancellablePromise<boolean> {
  */
 export function CheckForUpdate(): $CancellablePromise<$models.UpdateCheck> {
     return $Call.ByID(3212302306).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType4($result);
     });
 }
 
@@ -100,7 +110,7 @@ export function DownloadUpdate(expectedVersion: string): $CancellablePromise<dow
  */
 export function ExpandBatch(pattern: string): $CancellablePromise<string[]> {
     return $Call.ByID(4127690252, pattern).then(($result: any) => {
-        return $$createType4($result);
+        return $$createType1($result);
     });
 }
 
@@ -288,10 +298,10 @@ export function WhenDone(): $CancellablePromise<string> {
 
 // Private type creation functions
 const $$createType0 = download$0.Item.createFrom;
-const $$createType1 = download$0.TaskActionResult.createFrom;
-const $$createType2 = $Create.Array($$createType1);
-const $$createType3 = $models.UpdateCheck.createFrom;
-const $$createType4 = $Create.Array($Create.Any);
+const $$createType1 = $Create.Array($Create.Any);
+const $$createType2 = download$0.TaskActionResult.createFrom;
+const $$createType3 = $Create.Array($$createType2);
+const $$createType4 = $models.UpdateCheck.createFrom;
 const $$createType5 = pairing$0.Record.createFrom;
 const $$createType6 = $Create.Array($$createType5);
 const $$createType7 = $models.ImportResult.createFrom;

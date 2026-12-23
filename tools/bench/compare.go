@@ -266,16 +266,12 @@ func runScenario(title string, src source, clients []clientRunner, rounds int) [
 	fmt.Println("| Client | Median wall | Median MiB/s | vs ref | CPU cores @ 1 Gbps | Peak RSS | SHA-256 |")
 	fmt.Println("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
 	for _, s := range summaries {
-		rss := "n/a"
-		if hasPeakRSS {
-			rss = fmt.Sprintf("%.1f MB", float64(s.medianRSS)/1e6)
-		}
 		vs := "—"
 		if refMbps > 0 {
 			vs = fmt.Sprintf("%.2fx", s.mbps/refMbps)
 		}
-		fmt.Printf("| %s | %.2fs | %.1f | %s | %.2f | %s | %d/%d |\n",
-			s.name, s.medianWall.Seconds(), s.mbps, vs, s.coresAt1Gbps, rss, s.verified, s.rounds)
+		fmt.Printf("| %s | %.2fs | %.1f | %s | %.2f | %.1f MB | %d/%d |\n",
+			s.name, s.medianWall.Seconds(), s.mbps, vs, s.coresAt1Gbps, float64(s.medianRSS)/1e6, s.verified, s.rounds)
 	}
 	return summaries
 }
@@ -329,7 +325,7 @@ func runSuite(cfg suiteConfig) {
 	)
 	for _, s := range uncappedSums {
 		if s.kind == "nimget" {
-			if hasPeakRSS && s.medianRSS >= 100e6 {
+			if s.medianRSS >= 100e6 {
 				failures = append(failures, fmt.Sprintf("uncapped peak RSS %.1f MB >= 100 MB", float64(s.medianRSS)/1e6))
 			}
 			if s.coresAt1Gbps >= 1.0 {

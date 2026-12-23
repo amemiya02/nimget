@@ -62,6 +62,12 @@ func (m *Manager) claim(t *task, j *job) {
 	j.total.Store(t.item.Total)
 	t.job = j
 	m.active[t.item.ID] = t
+	if m.maySleep == nil {
+		var err error
+		if m.maySleep, err = m.opts.KeepAwake("NimGet is downloading"); err != nil {
+			m.log.Warn("the computer may go to sleep while downloading", "err", err)
+		}
+	}
 }
 
 // release ends the task's job. The caller holds m.mu.
@@ -70,6 +76,10 @@ func (m *Manager) release(t *task) {
 	close(t.job.done)
 	t.job = nil
 	delete(m.active, t.item.ID)
+	if len(m.active) == 0 && m.maySleep != nil {
+		m.maySleep()
+		m.maySleep = nil
+	}
 }
 
 // waitStopped returns once every job has recorded its result.
@@ -280,7 +290,7 @@ func (m *Manager) start(ctx context.Context, t *task, s settings.Settings, now t
 		return m.update(ctx, item)
 	}
 	// Re-check confinement: a symlinked ancestor may have changed since Add.
-	if _, err := confine(m.allowedRoots(), item.Destination); err != nil {
+	if _, err := m.confine(new(folders), item.Destination); err != nil {
 		item.Status, item.Error, item.Failure = download.StatusFailed, err.Error(), classifyFailure(err)
 		return m.update(ctx, item)
 	}

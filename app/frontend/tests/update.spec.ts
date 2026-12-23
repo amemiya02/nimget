@@ -17,7 +17,6 @@ test("checks and queues a verified update from the settings by keyboard", async 
   await mockDesktop(page, {
     State: () => ({ version: "v1.4.1", canCheckUpdates: true }),
     Settings: () => ({ desktop: { language: "en", checkUpdates: false }, schedule: {} }),
-    WhenDone: () => "",
     List: () => items,
     CheckForUpdate: async () => {
       switch (++checks) {
@@ -70,7 +69,6 @@ test("a queued update leaves the focus where the user has moved it", async ({ pa
   await mockDesktop(page, {
     State: () => ({ version: "v1.4.1", canCheckUpdates: true, update: release }),
     Settings: () => ({ desktop: { language: "en", checkUpdates: false }, schedule: {} }),
-    WhenDone: () => "",
     DownloadUpdate: () => new Promise((resolve) => { finish = () => resolve({ id: "update" }); }),
   });
   await page.goto("/");
@@ -110,7 +108,6 @@ test("checks manually even when automatic checks are off and explains missing pa
   await mockDesktop(page, {
     State: () => ({ version: "v1.4.1", canCheckUpdates: true }),
     Settings: () => ({ desktop: { language: "en", checkUpdates: false }, schedule: {} }),
-    WhenDone: () => "",
     CheckForUpdate: () => {
       switch (++checks) {
         case 1: throw new Error("offline");

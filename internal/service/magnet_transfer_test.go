@@ -195,6 +195,7 @@ func assertMagnetOutputPath(t *testing.T, want, got string) {
 
 func assertMagnetQuarantine(t *testing.T, path string) {
 	t.Helper()
+	testfixture.RequireOrdinaryFile(t, path)
 	// The quarantine package's platform tests verify the metadata format.
 	// Exercise the supported readable state at the Windows filesystem seam.
 	if os.PathSeparator != '\\' {

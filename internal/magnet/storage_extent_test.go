@@ -2,7 +2,9 @@ package magnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,6 +138,93 @@ func TestDirectoryStorageHandlePoolUpgradeEvictionAndSync(t *testing.T) {
 		}
 		if string(got) != string(payload) {
 			t.Fatalf("file %d content mismatch after Close", i)
+		}
+	}
+}
+
+// A payload that was checked in full and holds no piece needs no second check.
+// One that could not be read may still hold some.
+func TestCheckedEmptyPayloadIsUntouched(t *testing.T) {
+	info := &metainfo.Info{Name: "payload", PieceLength: 4, Length: 8, Pieces: make([]byte, 40)}
+	manifest := Manifest{Total: 8, Files: []PayloadFile{{Path: []string{"payload"}, Size: 8}}, extents: []int{0}}
+	for name, tc := range map[string]struct {
+		found      []bool // what the check says of each piece it reaches
+		unreadable bool
+		untouched  bool
+	}{
+		"none found":        {found: []bool{false, false}, untouched: true},
+		"one found":         {found: []bool{false, true}},
+		"check interrupted": {found: []bool{false}},
+		"unreadable":        {found: []bool{false, false}, unreadable: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file, err := os.Create(filepath.Join(t.TempDir(), "payload"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := NewFileStorage(manifest, file, true)
+			defer st.Close()
+			tor, err := st.OpenTorrent(t.Context(), info, metainfo.Hash{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.unreadable {
+				_ = file.Close()
+			}
+			for i, complete := range tc.found {
+				piece := tor.Piece(info.Piece(i))
+				if _, err := piece.ReadAt(make([]byte, 4), 0); errors.Is(err, io.EOF) == tc.unreadable {
+					t.Fatalf("reading a piece: %v", err)
+				}
+				mark := piece.MarkNotComplete
+				if complete {
+					mark = piece.MarkComplete
+				}
+				if err := mark(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := st.Untouched(); got != tc.untouched {
+				t.Errorf("untouched = %v", got)
+			}
+		})
+	}
+}
+
+// A new payload has nothing to hash. While no byte came, the next attempt has
+// nothing to hash either.
+func TestUntouchedPayloadNeedsNoCheck(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &metainfo.Info{Name: "payload", PieceLength: 4, Length: 8, Pieces: make([]byte, 40)}
+	manifest := Manifest{Total: 8, Files: []PayloadFile{{Path: []string{"payload"}, Size: 8}}, extents: []int{0}}
+	saved := NewFileStorage(manifest, file, true)
+	if saved.Untouched() {
+		t.Error("a payload that may hold pieces counts as untouched")
+	}
+	st := NewFileStorage(manifest, file, false)
+	defer st.Close()
+	for _, s := range []StagedPayload{saved, st} {
+		tor, err := s.OpenTorrent(t.Context(), info, metainfo.Hash{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if known := tor.Piece(info.Piece(0)).Completion().Ok; known != (s == st) {
+			t.Errorf("piece state known = %v", known)
+		}
+		if s == saved {
+			continue
+		}
+		if !s.Untouched() {
+			t.Error("an unused payload counts as written")
+		}
+		if _, err := tor.Piece(info.Piece(1)).WriteAt([]byte("data"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if s.Untouched() {
+			t.Error("a written payload counts as untouched")
 		}
 	}
 }

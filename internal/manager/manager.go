@@ -43,6 +43,8 @@ type Options struct {
 	FlushInterval time.Duration
 	// Defaults are used until settings are saved; zero means settings.Default().
 	Defaults settings.Settings
+	// KeepAwake holds off sleep while a download runs; default is nothing.
+	KeepAwake func(reason string) (release func(), err error)
 	// InspectTimeout bounds the probe that names a download; default 15s.
 	InspectTimeout time.Duration
 }
@@ -74,6 +76,7 @@ type Manager struct {
 	tasks    map[string]*task
 	order    []*task          // all tasks, oldest first
 	active   map[string]*task // tasks with a job
+	maySleep func()           // lets the computer sleep again; nil while it may
 	reserved *reservations
 	closing  bool // Run is stopping; nothing new may join wg
 }
@@ -94,6 +97,9 @@ func New(repo download.Repository, runner download.Runner, opts Options) (*Manag
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
+	if opts.KeepAwake == nil {
+		opts.KeepAwake = func(string) (func(), error) { return nil, nil }
+	}
 	if opts.FlushInterval <= 0 {
 		opts.FlushInterval = 5 * time.Second
 	}
@@ -103,7 +109,7 @@ func New(repo download.Repository, runner download.Runner, opts Options) (*Manag
 	if opts.Defaults.MaxConcurrent == 0 {
 		opts.Defaults = settings.Default()
 	}
-	roots, err := resolveRoots(opts.DownloadRoots)
+	roots, err := new(folders).resolveRoots(opts.DownloadRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -162,14 +168,19 @@ func (m *Manager) loadSettings(ctx context.Context) (settings.Settings, error) {
 
 // allowedRoots are the service's download roots plus the directories picked
 // in the GUI.
-func (m *Manager) allowedRoots() []string {
+func (m *Manager) allowedRoots(f *folders) []string {
 	roots := slices.Clip(m.roots)
 	for _, dir := range m.Settings().ExtraRoots {
-		if resolved, err := resolveRoots([]string{dir}); err == nil {
+		if resolved, err := f.resolveRoots([]string{dir}); err == nil {
 			roots = append(roots, resolved...)
 		}
 	}
 	return roots
+}
+
+// confine checks destination against the folders that downloads may use now.
+func (m *Manager) confine(f *folders, destination string) (string, error) {
+	return f.confine(m.allowedRoots(f), destination)
 }
 
 // Settings returns the settings in force.
@@ -246,21 +257,63 @@ func (m *Manager) saveSettings(ctx context.Context, s settings.Settings) ([]*job
 	return blocked, nil
 }
 
+// Add queues one download. Without a destination, its server names the file.
 func (m *Manager) Add(ctx context.Context, req download.Request) (download.Item, error) {
 	if magnet.IsLink(strings.TrimSpace(req.URL)) {
 		return m.addMagnet(ctx, req)
 	}
-	return m.add(ctx, req, m.opts.InspectTimeout, "", func(ctx context.Context, item download.Item) (bool, error) {
-		return true, m.repo.Create(ctx, item)
-	})
+	return m.add(ctx, req, m.inspectWithin(m.opts.InspectTimeout), "", m.create)
 }
 
-func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout time.Duration, captureProof string, persist func(context.Context, download.Item) (bool, error)) (download.Item, error) {
-	invalid := func(err error) (download.Item, error) {
-		return download.Item{}, fmt.Errorf("%w: %w", download.ErrInvalidDownload, err)
+func (m *Manager) create(ctx context.Context, item download.Item) (bool, error) {
+	return true, m.repo.Create(ctx, item)
+}
+
+func (m *Manager) add(ctx context.Context, req download.Request, inspect inspector, captureProof string, persist persister) (download.Item, error) {
+	f := new(folders)
+	p, err := m.place(ctx, f, req, inspect, captureProof)
+	if err != nil {
+		return download.Item{}, err
 	}
-	rawURL := strings.TrimSpace(req.URL)
-	if err := validateURL(rawURL); err != nil {
+	return m.enqueue(ctx, f, p, persist)
+}
+
+// addedAt is the time of a new download. The queue is in that order, so it is
+// later than the last one's even within a tick of the clock. The caller holds m.mu.
+func (m *Manager) addedAt() time.Time {
+	now := m.opts.Now().UTC()
+	if len(m.order) == 0 {
+		return now
+	}
+	last := m.order[len(m.order)-1].item.CreatedAt
+	if early := last.Sub(now); early >= 0 && early < time.Second {
+		return last.Add(time.Nanosecond)
+	}
+	return now
+}
+
+// inspector asks a server about a source.
+type inspector func(ctx context.Context, rawURL string, headers http.Header) (download.Remote, error)
+
+// persister stores a new item. It reports false if an earlier one stands for it.
+type persister func(context.Context, download.Item) (created bool, err error)
+
+// placement is a checked request and where its file goes.
+type placement struct {
+	req         download.Request
+	destination string
+	// numbered is whether a taken name gets a number instead of an error.
+	numbered bool
+}
+
+// place checks a web download and finds its destination. It can take as long
+// as the server does, so it runs without the lock.
+func (m *Manager) place(ctx context.Context, f *folders, req download.Request, inspect inspector, captureProof string) (placement, error) {
+	invalid := func(err error) (placement, error) {
+		return placement{}, fmt.Errorf("%w: %w", download.ErrInvalidDownload, err)
+	}
+	req.URL = strings.TrimSpace(req.URL)
+	if err := validateURL(req.URL); err != nil {
 		return invalid(err)
 	}
 	if err := validateOptions(req.Priority, req.Connections, req.SpeedLimit); err != nil {
@@ -271,70 +324,76 @@ func (m *Manager) add(ctx context.Context, req download.Request, inspectTimeout 
 			return invalid(err)
 		}
 	}
-	destination := strings.TrimSpace(req.Destination)
-	named := destination == ""
-	if named {
-		// The name comes from the server; probe before taking the lock.
+	p := placement{req: req, destination: strings.TrimSpace(req.Destination)}
+	if p.destination == "" {
+		p.numbered = true
 		dir := strings.TrimSpace(req.Directory)
 		if dir != "" && !filepath.IsAbs(dir) {
 			return invalid(errors.New("directory must be an absolute path"))
 		}
-		name := fileName("", rawURL)
+		name := fileName("", req.URL)
 		if req.WebsiteSession == nil || req.WebsiteSession.Usable(m.opts.Now()) {
-			headers := m.headers(hostOf(rawURL), req.Headers)
+			headers := m.headers(hostOf(req.URL), req.Headers)
 			if req.WebsiteSession != nil {
 				req.WebsiteSession.Apply(headers)
 			}
-			remote, err := m.inspect(ctx, rawURL, headers, inspectTimeout)
+			remote, err := inspect(ctx, req.URL, headers)
 			if captureProof != "" && (err != nil || remote.AttachmentProof != captureProof) {
-				return download.Item{}, download.ErrCaptureNotReplayable
+				return placement{}, download.ErrCaptureNotReplayable
 			}
 			if err == nil {
-				name = remoteName(rawURL, remote)
+				name = remoteName(req.URL, remote)
 			}
 		} else if captureProof != "" {
-			return download.Item{}, download.ErrCaptureNotReplayable
+			return placement{}, download.ErrCaptureNotReplayable
 		}
 		if dir == "" {
 			dir = filepath.Join(m.roots[0], category(name))
 		}
-		destination = filepath.Join(dir, name)
+		p.destination = filepath.Join(dir, name)
 	}
-	destination, err := confine(m.allowedRoots(), destination)
-	if err != nil {
+	var err error
+	if p.destination, err = m.confine(f, p.destination); err != nil {
 		return invalid(err)
 	}
+	_ = f.orSelf(filepath.Dir(p.destination)) // enqueue needs it under the lock
+	return p, nil
+}
+
+// enqueue reserves the destination of p, and stores and announces its item.
+func (m *Manager) enqueue(ctx context.Context, f *folders, p placement, persist persister) (download.Item, error) {
 	id, err := newID()
 	if err != nil {
 		return download.Item{}, err
 	}
-	now := m.opts.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return download.Item{}, err
 	}
+	now := m.addedAt()
 	// Two items sharing a destination would share .part files, and deleting
 	// one with its files would destroy the other's data.
-	dir := filepath.Dir(destination)
-	if named {
-		destination, err = m.reserved.freeName(dir, filepath.Base(destination), "")
+	destination, dir := p.destination, filepath.Dir(p.destination)
+	if p.numbered {
+		destination, err = m.reserved.freeName(dir, f.orSelf(dir), filepath.Base(destination), "")
 		if err != nil {
 			return download.Item{}, err
 		}
-	} else if other := m.reserved.owner(destination, resolveDir(dir), ""); other != "" {
-		return invalid(fmt.Errorf("destination %s is already used by download %s", destination, other))
+	} else if other := m.reserved.owner(destination, f.orSelf(dir), ""); other != "" {
+		return download.Item{}, fmt.Errorf("%w: destination %s is already used by download %s", download.ErrInvalidDownload, destination, other)
 	}
 	item := download.Item{
-		ID: id, URL: rawURL, Destination: destination, Status: download.StatusQueued,
-		Priority: req.Priority, Connections: req.Connections, SpeedLimit: req.SpeedLimit,
-		Checksum: strings.TrimSpace(req.Checksum), Headers: req.Headers,
-		CreatedAt: now, UpdatedAt: now, WebsiteSession: req.WebsiteSession,
+		ID: id, URL: p.req.URL, Destination: destination, Status: download.StatusQueued,
+		Priority: p.req.Priority, Connections: p.req.Connections, SpeedLimit: p.req.SpeedLimit,
+		Checksum: strings.TrimSpace(p.req.Checksum), Headers: p.req.Headers,
+		CreatedAt: now, UpdatedAt: now, WebsiteSession: p.req.WebsiteSession,
 	}
 	created, err := persist(ctx, item)
 	if err != nil || !created {
 		return download.Item{}, err
 	}
+	m.reserved.set(id, destination, f)
 	m.commit(item, false)
 	m.log.Info("download added", "id", id)
 	m.signal()
@@ -365,10 +424,12 @@ func validateOptions(priority, conns int, speedLimit int64) error {
 	return nil
 }
 
-func (m *Manager) inspect(ctx context.Context, rawURL string, headers http.Header, timeout time.Duration) (download.Remote, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	return m.runner.Inspect(ctx, rawURL, headers)
+func (m *Manager) inspectWithin(timeout time.Duration) inspector {
+	return func(ctx context.Context, rawURL string, headers http.Header) (download.Remote, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return m.runner.Inspect(ctx, rawURL, headers)
+	}
 }
 
 func remoteName(rawURL string, remote download.Remote) string {

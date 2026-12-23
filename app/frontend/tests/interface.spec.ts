@@ -112,12 +112,15 @@ test("fits the smallest window", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Settings" })).toBeInViewport({ ratio: 1 });
   await expect(row.getByRole("button", { name: /^Pause for/ })).toBeInViewport({ ratio: 1 });
   await expect(row.getByRole("button", { name: /^More actions for/ })).toBeInViewport({ ratio: 1 });
-  expect((await row.boundingBox())!.height).toBe(48);
+  expect((await row.boundingBox())!.height).toBe(60);
+  const still = page.getByRole("main").getByRole("listitem").nth(1);
+  expect((await still.boundingBox())!.height).toBe(44);
+  expect((await still.locator(".row-check").boundingBox())!.height).toBeGreaterThanOrEqual(43); // the row's line takes one
   expect(await page.locator(".list").evaluate((list) => list.scrollWidth - list.clientWidth)).toBe(0);
 
   // The bulk actions replace the column labels in place.
   const top = (await row.boundingBox())!.y;
-  await page.getByRole("checkbox", { name: "Select all visible tasks" }).check();
+  await page.getByRole("checkbox", { name: "Select all matching tasks" }).check();
   await expect(page.getByRole("button", { name: "Clear", exact: true })).toBeInViewport({ ratio: 1 });
   expect((await row.boundingBox())!.y).toBe(top);
 });
@@ -161,7 +164,7 @@ test("operates the header menu by keyboard", async ({ page }) => {
   const more = page.getByRole("button", { name: "More", exact: true });
   await more.press("Enter");
   const menu = page.getByRole("menu", { name: "More" });
-  const items = menu.getByRole("menuitem");
+  const items = menu.getByRole("menuitem").or(menu.getByRole("menuitemradio"));
   await expect(more).toHaveAttribute("aria-expanded", "true");
   await expect(items.first()).toBeFocused();
   await page.keyboard.press("ArrowDown");
@@ -218,7 +221,7 @@ test("copies a source link without showing its query or offering it as a downloa
 test("previews the theme and the language and puts them back on Cancel", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" });
   const settings = { desktop: { language: "en" }, schedule: {} };
-  await mockDesktop(page, { Settings: () => settings, WhenDone: () => "", SaveSettings: (next) => next });
+  await mockDesktop(page, { Settings: () => settings, SaveSettings: (next) => next });
   await page.goto("/");
   const html = page.locator("html");
   await expect(html).toHaveAttribute("data-resolved-theme", "light");
@@ -307,7 +310,7 @@ test("keeps the cursor in place when the user pauses one download after another"
   await mockDesktop(page, { List: () => items, Pause: (id) => { paused.push(id); } });
   await page.goto("/");
   const row = (name: string) => page.getByRole("listitem").filter({ hasText: name });
-  await expect(page.getByRole("listitem")).toHaveCount(100);
+  await expect(row("t0000.zip")).toBeVisible();
   for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
   await expect(row("t0002.zip")).toBeFocused();
 
@@ -322,10 +325,9 @@ test("keeps the cursor in place when the user pauses one download after another"
   await page.keyboard.press("ArrowDown");
   await expect(row("t0005.zip")).toBeFocused();
 
-  // A download that finishes by itself does not take the cursor past the mounted rows.
+  // A download that finishes by itself does not take the cursor thousands of rows away.
   await update({ ...items[5], status: "completed" });
   await expect(row("t0006.zip")).toBeFocused();
-  await expect(page.getByRole("listitem")).toHaveCount(100);
 });
 
 test("the cursor takes the next row of a short list after a pause", async ({ page }) => {
@@ -370,14 +372,13 @@ test("pausing everything keeps the cursor and the list in place", async ({ page 
   const items = Array.from({ length: 3000 }, (_, i) => task(`t${String(i).padStart(4, "0")}`, "queued", { createdAt: new Date(1.79e12 + i * 1000).toISOString() }));
   await mockDesktop(page, { List: () => items });
   await page.goto("/");
-  await expect(page.getByRole("listitem")).toHaveCount(100);
+  await expect(page.getByRole("listitem").first()).toBeVisible();
   for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
   await page.evaluate((items) => items.forEach((item, i) => (window as any)._wails.dispatchWailsEvent({
     name: "download", data: { type: "updated", item: { ...item, status: "paused" }, sequence: i + 1 },
   })), items);
   await expect(page.getByRole("heading", { name: "Paused 3000" })).toBeVisible();
   await expect(page.getByRole("listitem").nth(2)).toBeFocused();
-  await expect(page.getByRole("listitem")).toHaveCount(100);
   expect(await page.locator(".list").evaluate((list) => list.scrollTop)).toBe(0);
 });
 
@@ -422,11 +423,11 @@ test("the list stays where the user is reading when the current row leaves it", 
   const list = page.locator(".list");
   await list.evaluate((element) => { element.scrollTop = 2400; });
   await emit(page, "download", { type: "updated", item: { ...items.find((item) => item.id === id), status: "completed", completed: 1024 }, sequence: 1 });
-  await expect(page.getByRole("listitem")).toHaveCount(79);
+  await expect(page.getByText("79 items", { exact: true })).toBeVisible();
   expect(await list.evaluate((element) => element.scrollTop)).toBeGreaterThan(2300);
-  await expect(page.getByRole("listitem").nth(2)).toBeFocused();
+  await expect(page.locator("[aria-posinset='3']")).toBeFocused();
   await page.keyboard.press("ArrowDown"); // the keyboard goes on from the cursor and shows it
-  await expect(page.getByRole("listitem").nth(3)).toBeInViewport();
+  await expect(page.locator("[aria-posinset='4']")).toBeInViewport();
 });
 
 test("holding Space pauses only one download", async ({ page }) => {
@@ -633,7 +634,7 @@ for (const [name, start] of [
     const wait = async (value?: unknown) => { await slow; done = true; return value; };
     await mockDesktop(page, {
       List: () => [task("a", "paused")],
-      Settings: () => ({ desktop: { language: "en" }, schedule: {} }), WhenDone: () => "",
+      Settings: () => ({ desktop: { language: "en" }, schedule: {} }),
       Delete: () => wait(), SaveSettings: (next) => wait(next), Reauthenticate: () => wait(),
     });
     await page.goto("/");
@@ -773,6 +774,23 @@ test("says why a download failed when it has no known category", async ({ page }
   await expect(page.getByRole("dialog")).toContainText("the torrent has no usable files");
 });
 
+test("shows the whole reason of a failure, or offers it as a tooltip", async ({ page }) => {
+  const item = (id: string, failure: string) => ({
+    id, status: "failed", failure, destination: `/downloads/${id}.zip`, url: `https://example.test/${id}`,
+    total: 5e9, completed: 0, createdAt: "2026-11-18T01:00:00Z", updatedAt: "2026-11-18T01:00:00Z",
+  });
+  await mockDesktop(page, { List: () => [item("magnet", "magnet-publication"), item("page", "web-page")] });
+  await page.goto("/");
+  for (const reason of ["Could not publish the verified magnet output", "Got a web page instead of the file"]) {
+    const note = page.getByTitle(reason);
+    await expect(note).toContainText(reason);
+    for (const width of [1280, 1000]) {
+      await page.setViewportSize({ width, height: 700 });
+      expect(await note.evaluate((element) => element.scrollWidth <= element.clientWidth), `${reason} at ${width}`).toBe(true);
+    }
+  }
+});
+
 test("opens New download when the desktop state cannot be read", async ({ page }) => {
   await mockDesktop(page, { State: () => { throw new Error("no state"); } });
   await page.goto("/");
@@ -801,7 +819,7 @@ test("explains an invalid speed in the interface language", async ({ page }) => 
   let saved = 0;
   await mockDesktop(page, {
     Settings: () => ({ desktop: { language: "zh-CN" }, schedule: {}, speedLimit: 0, torrentUploadLimit: 1024 }),
-    WhenDone: () => "", SaveSettings: (next) => { saved++; return next; },
+    SaveSettings: (next) => { saved++; return next; },
   });
   await page.goto("/");
   await page.getByRole("button", { name: "设置" }).click();
@@ -818,7 +836,6 @@ test("contrast themes keep native checkboxes, visible progress and the current v
   await mockDesktop(page, {
     List: () => [task("a", "running", { completed: 512 })],
     Settings: () => ({ desktop: {}, schedule: {}, proxy: {}, sites: [] }),
-    WhenDone: () => "",
   });
   await page.goto("/");
   const checkbox = page.getByRole("checkbox", { name: "Select a.zip" });
@@ -854,7 +871,6 @@ test("contrast themes keep native checkboxes, visible progress and the current v
 test("names the speed rule that is wrong", async ({ page }) => {
   await mockDesktop(page, {
     Settings: () => ({ desktop: {}, schedule: { speedRules: [{ from: "08:00", to: "12:00", limit: 1 << 20 }, { from: "13:00", to: "18:00", limit: 1 << 20 }] }, proxy: {}, sites: [] }),
-    WhenDone: () => "",
     SaveSettings: () => { throw new Error("must not save"); },
   });
   await page.goto("/");

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Events } from "@wailsio/runtime";
-import { Ellipsis, FolderInput, FolderOutput, KeyRound, Pause, Play, Search, X } from "lucide-react";
+import { Ellipsis, FolderInput, FolderOutput, KeyRound, Moon, Pause, Play, Power, Search, X } from "lucide-react";
 import AddDialog from "./AddDialog";
 import { Desktop, State } from "./api";
 import { BulkReportDialog, RemoveDialog, useBulkActions } from "./bulk";
@@ -54,13 +54,17 @@ function Shell() {
   const [legacyImport, setLegacyImport] = useState("");
   // The end-of-queue countdown can open over another dialog.
   const [countdown, setCountdown] = useState<{ action: string; left: number } | null>(null);
-  // A batch with rejected links keeps its form while the dialog is closed.
+  // A batch keeps its form while the dialog is closed, until all its links are added.
   const [retainAddDraft, setRetainAddDraft] = useState(false);
+  /** waitingLink came while such a batch was there. More than one are lines. */
+  const [waitingLink, setWaitingLink] = useState("");
   const [addFormKey, setAddFormKey] = useState(0);
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const [queuingUpdate, setQueuingUpdate] = useState(false);
   const [dismissedUpdate, setDismissedUpdate] = useState(() => readStorage("dismissedUpdate"));
   const [canConvert, setCanConvert] = useState(false);
+  /** whenDone is what the computer does, once, when the queue finishes: nothing, "sleep" or "shutdown". */
+  const [whenDone, setWhenDone] = useState("");
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const menuID = useId();
@@ -79,8 +83,17 @@ function Shell() {
   if (dialog && "id" in dialog && !task) setDialog(null);
 
   const openAdd = useCallback((text?: string) => {
-    if (!down) setDialog({ kind: "add", prefill: { text } });
-  }, [down]);
+    if (down) return;
+    if (retainAddDraft && text) setWaitingLink((old) => old && old !== text ? `${old}\n${text}` : text);
+    setDialog({ kind: "add", prefill: { text } });
+  }, [down, retainAddDraft]);
+  const latestOpenAdd = useRef(openAdd); // a notice can be older than what it opens
+  latestOpenAdd.current = openAdd;
+  /** openFromNotice opens the dialog from a notice that then goes away, so a button that stays gets the focus back. */
+  const openFromNotice = useCallback((text?: string) => {
+    addButton.current?.focus({ preventScroll: true });
+    latestOpenAdd.current(text);
+  }, []);
   const ok = (text: string) => notify({ kind: "ok", text });
 
   useEffect(() => {
@@ -90,6 +103,7 @@ function Shell() {
     });
     load();
     Desktop.CanConvert().then(setCanConvert).catch(() => {});
+    Desktop.WhenDone().then(setWhenDone).catch(() => {});
     const offs = [
       Events.On("stopped", load),
       Events.On("update", load),
@@ -98,23 +112,17 @@ function Shell() {
     return () => offs.forEach((off) => off());
   }, [fail]);
 
-  useEffect(() => Events.On("clipboard", ({ data }) => {
-    if (takeOwnCopy(data)) return;
+  const offerLink = useCallback((text: string) => {
     notify({
       kind: "offer",
       text: t("clip.title"),
-      detail: looksLikeCurl(data) ? t("clip.curl") : displayURL(data),
-      action: {
-        label: t("clip.download"),
-        opensDialog: true,
-        run: () => {
-          // The offer goes away, so the dialog gives the focus back to a button that stays.
-          addButton.current?.focus({ preventScroll: true });
-          openAdd(data);
-        },
-      },
+      detail: looksLikeCurl(text) ? t("clip.curl") : text.split("\n").map(displayURL).join(" "),
+      action: { label: t("clip.download"), opensDialog: true, run: () => openFromNotice(text) },
     });
-  }), [notify, openAdd, t]);
+  }, [notify, openFromNotice, t]);
+  useEffect(() => Events.On("clipboard", ({ data }) => {
+    if (!takeOwnCopy(data)) offerLink(data);
+  }), [offerLink]);
 
   // The macOS menu bar's Settings… and New Download… items.
   useEffect(() => Events.On("menu", ({ data }) => {
@@ -128,7 +136,7 @@ function Shell() {
     if (!countdown) return;
     if (countdown.left <= 0) {
       setCountdown(null);
-      Desktop.PerformWhenDone(countdown.action).catch(fail);
+      Desktop.PerformWhenDone(countdown.action).catch(fail).then(Desktop.WhenDone).then(setWhenDone).catch(() => {});
       return;
     }
     const timer = window.setTimeout(() => setCountdown({ ...countdown, left: countdown.left - 1 }), 1000);
@@ -171,6 +179,10 @@ function Shell() {
   const finishLegacyImport = (confirm: boolean) => {
     setLegacyImport("");
     Desktop.FinishLegacyImport(legacyImport, confirm).then(reportImport).catch(fail);
+  };
+
+  const chooseWhenDone = (action: string) => {
+    Desktop.SetWhenDone(action).then(() => setWhenDone(action)).catch(fail);
   };
 
   const exportQueue = (save: () => Promise<string>) => {
@@ -233,6 +245,8 @@ function Shell() {
         disabled={!!down}
         onAdd={() => openAdd()}
         addButton={addButton}
+        whenDone={whenDone}
+        onCancelWhenDone={() => chooseWhenDone("")}
         onSettings={() => setDialog({ kind: "settings" })}
       />
 
@@ -344,6 +358,14 @@ function Shell() {
             { icon: FolderInput, label: t("header.import"), onSelect: () => void importQueue() },
             { icon: FolderOutput, label: t("header.export"), onSelect: () => exportQueue(Desktop.ExportQueue) },
             { icon: KeyRound, label: t("header.backup"), onSelect: () => setDialog({ kind: "backup" }) },
+            {
+              title: t("whenDone.title"),
+              choices: [
+                { icon: X, label: t("whenDone.nothing"), checked: !whenDone, onSelect: () => chooseWhenDone("") },
+                { icon: Moon, label: t("whenDone.sleep"), checked: whenDone === "sleep", onSelect: () => chooseWhenDone("sleep") },
+                { icon: Power, label: t("whenDone.shutdown"), checked: whenDone === "shutdown", onSelect: () => chooseWhenDone("shutdown") },
+              ],
+            },
           ]}
           onClose={closeMenu}
         />
@@ -360,14 +382,21 @@ function Shell() {
         <AddDialog
           key={addFormKey}
           prefill={dialog?.kind === "add" ? dialog.prefill : null}
-          hasNewPrefill={retainAddDraft && dialog?.kind === "add" && !!dialog.prefill.text}
+          linkWaits={!!waitingLink}
           defaultDirectory={state.defaultDirectory}
+          notify={notify}
+          dismiss={dismiss}
           onClose={(keepDraft) => {
             setRetainAddDraft(keepDraft);
-            closeDialog();
+            setDialog((open) => open?.kind === "add" ? null : open);
+            if (keepDraft || !waitingLink) return;
+            setWaitingLink("");
+            offerLink(waitingLink);
           }}
+          onReview={() => openFromNotice()}
           onStartNew={() => {
-            if (!retainAddDraft) openAdd();
+            setDialog({ kind: "add", prefill: { text: waitingLink || undefined } });
+            setWaitingLink("");
             setRetainAddDraft(false);
             setAddFormKey((key) => key + 1);
           }}
@@ -425,7 +454,7 @@ function Shell() {
           left={countdown.left}
           onCancel={() => {
             setCountdown(null);
-            Desktop.SetWhenDone("").catch(fail);
+            chooseWhenDone("");
           }}
         />
       )}

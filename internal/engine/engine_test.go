@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/amemiya02/nimget/internal/filelock"
+	"github.com/amemiya02/nimget/internal/testfixture"
 )
 
 func run(t *testing.T, cfg Config, url, dest string) error {
@@ -30,6 +31,9 @@ func requireFile(t *testing.T, path string, want []byte) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("%s differs from the source (%d vs %d bytes)", path, len(got), len(want))
+	}
+	if filepath.Ext(path) != ".part" {
+		testfixture.RequireOrdinaryFile(t, path)
 	}
 	for _, suffix := range []string{".part", ".part.meta", ".lock"} {
 		if _, err := os.Stat(path + suffix); err == nil {

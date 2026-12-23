@@ -6,7 +6,7 @@ import UpdateControls from "./UpdateControls";
 import { Desktop, ProxyMode, Settings, SpeedRule, State, message } from "./api";
 import { parseSpeed, speedText } from "./format";
 import { useI18n } from "./i18n";
-import { applyTheme, loadTheme, writeStorage, type Theme } from "./theme";
+import { applyTheme, isMac, loadTheme, writeStorage, type Theme } from "./theme";
 import { Field, Modal, Segmented, Switch } from "./ui";
 
 type Props = {
@@ -54,18 +54,14 @@ export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate,
   const [siteValidation, setSiteValidation] = useState(0);
   const [autostart, setAutostart] = useState(state.autostart);
   const [theme, setTheme] = useState<Theme>(loadTheme);
-  const [whenDone, setWhenDone] = useState("");
-  const [initialWhenDone, setInitialWhenDone] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    Promise.all([Desktop.Settings(), Desktop.WhenDone()])
-      .then(([loaded, action]) => {
+    Desktop.Settings()
+      .then((loaded) => {
         setStored(loaded);
         setS(loaded);
-        setWhenDone(action);
-        setInitialWhenDone(action);
         setLimit(speedText(loaded.speedLimit));
         setRules((loaded.schedule.speedRules ?? []).map((r) => ({ from: r.from, to: r.to, limit: speedText(r.limit) })));
         setSites((loaded.sites ?? []).map((site, id) => draftSite(id, site)));
@@ -118,7 +114,6 @@ export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate,
       });
       const saved = await Desktop.SaveSettings(next);
       setStored(saved);
-      if (whenDone !== initialWhenDone) await Desktop.SetWhenDone(whenDone);
       if (autostart !== state.autostart) await Desktop.SetAutostart(autostart);
       writeStorage("theme", theme);
       applyTheme(theme); // Escape during the request put the old one back
@@ -218,12 +213,9 @@ export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate,
               <Row inputId={`${id}-connections`} label={t("settings.connections")} hint={t("settings.httpConnectionsHint")}>
                 <input id={`${id}-connections`} name="connections" type="number" min={1} max={32} value={s.connections} aria-describedby={`${id}-connections-hint`} onChange={(e) => set({ connections: num(e.target.value) })} />
               </Row>
-              <details className="more-settings">
-                <summary>{t("settings.connectionLimits")}</summary>
-                <Row inputId={`${id}-host-connections`} label={t("settings.hostConnections")} hint={t("settings.httpConnectionsHint")}>
-                  <input id={`${id}-host-connections`} name="hostConnections" type="number" min={1} max={64} value={s.hostConnections} aria-describedby={`${id}-host-connections-hint`} onChange={(e) => set({ hostConnections: num(e.target.value) })} />
-                </Row>
-              </details>
+              <Row inputId={`${id}-host-connections`} label={t("settings.hostConnections")} hint={t("settings.httpConnectionsHint")}>
+                <input id={`${id}-host-connections`} name="hostConnections" type="number" min={1} max={64} value={s.hostConnections} aria-describedby={`${id}-host-connections-hint`} onChange={(e) => set({ hostConnections: num(e.target.value) })} />
+              </Row>
               <Row inputId={`${id}-download`} label={t("settings.speedLimit")}>
                 <input id={`${id}-download`} name="speedLimit" placeholder={t("settings.speedHint")} value={limit} aria-invalid={invalid?.field === "limit"} onChange={(e) => { setLimit(e.target.value); setInvalid(null); }} />
               </Row>
@@ -239,15 +231,8 @@ export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate,
               </Row>
               <Switch checked={s.desktop.askDirectory} onChange={(v) => desk({ askDirectory: v })} label={t("settings.askDirectory")} />
               <Switch checked={s.desktop.openWhenDone} onChange={(v) => desk({ openWhenDone: v })} label={t("settings.openWhenDone")} />
-              <Row inputId={`${id}-when-done`} label={t("settings.whenDone")} hint={t("settings.whenDoneHint")}>
-                <select id={`${id}-when-done`} aria-describedby={`${id}-when-done-hint`} value={whenDone} onChange={(e) => setWhenDone(e.target.value)}>
-                  <option value="">{t("whenDone.nothing")}</option>
-                  <option value="sleep">{t("whenDone.sleep")}</option>
-                  <option value="shutdown">{t("whenDone.shutdown")}</option>
-                </select>
-              </Row>
               <Field label={t("settings.ffmpeg")} hint={t("settings.ffmpegHint")}>
-                <input className="mono" placeholder="/opt/homebrew/bin/ffmpeg" value={s.desktop.ffmpeg ?? ""} onChange={(e) => desk({ ffmpeg: e.target.value })} spellCheck={false} />
+                <input className="mono" placeholder={isMac ? "/opt/homebrew/bin/ffmpeg" : "C:\\ffmpeg\\bin\\ffmpeg.exe"} value={s.desktop.ffmpeg ?? ""} onChange={(e) => desk({ ffmpeg: e.target.value })} spellCheck={false} />
               </Field>
               {(s.extraRoots ?? []).length > 0 && (
                 <Field label={t("settings.extraRoots")} plain>
@@ -270,7 +255,7 @@ export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate,
               {windowed && (
                 <div className="rule">
                   <input type="time" aria-label={t("settings.startTime")} value={s.schedule.start ?? ""} onChange={(e) => set({ schedule: { ...s.schedule, start: e.target.value } })} />
-                  <span className="muted">{t("settings.and")}</span>
+                  <span className="muted" aria-hidden="true">–</span>
                   <input type="time" aria-label={t("settings.endTime")} value={s.schedule.stop ?? ""} onChange={(e) => set({ schedule: { ...s.schedule, stop: e.target.value } })} />
                 </div>
               )}
@@ -287,7 +272,7 @@ export default function SettingsDialog({ state, queuingUpdate, onDownloadUpdate,
               {rules.map((r, i) => (
                 <div className="rule" key={i}>
                   <input type="time" aria-label={t("settings.startTime")} value={r.from} onChange={(e) => rule(i, { from: e.target.value })} />
-                  <span className="muted">{t("settings.and")}</span>
+                  <span className="muted" aria-hidden="true">–</span>
                   <input type="time" aria-label={t("settings.endTime")} value={r.to} onChange={(e) => rule(i, { to: e.target.value })} />
                   <input className="grow" aria-label={t("add.speedLimit")} placeholder={t("settings.ruleLimit")} value={r.limit} aria-invalid={invalid?.field === i} onChange={(e) => rule(i, { limit: e.target.value })} />
                   <button className="icon ghost" title={t("common.remove")} aria-label={t("common.remove")} onClick={() => { setInvalid(null); setRules(rules.filter((_, j) => j !== i)); }}>

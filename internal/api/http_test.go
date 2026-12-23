@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,19 @@ func (f *fakeDownloads) Add(_ context.Context, req download.Request) (download.I
 	item := download.Item{ID: "id-1", URL: req.URL, Destination: req.Destination, Status: download.StatusQueued, Priority: req.Priority}
 	f.items = append(f.items, item)
 	return item, nil
+}
+
+func (f *fakeDownloads) AddAll(ctx context.Context, reqs []download.Request, report func(download.Item, error)) {
+	for _, req := range reqs {
+		switch req.URL {
+		case "":
+			report(download.Item{}, fmt.Errorf("%w: a link is required", download.ErrInvalidDownload))
+		case "broken":
+			report(download.Item{}, errors.New("disk path /secret failed"))
+		default:
+			report(f.Add(ctx, req))
+		}
+	}
 }
 
 func (f *fakeDownloads) List(context.Context) ([]download.Item, error) {
@@ -195,6 +209,9 @@ func TestLocalAuthorizationDenials(t *testing.T) {
 		"DNS rebinding host":  {http.MethodGet, list, map[string]string{"Host": "evil.example:51000"}, http.StatusForbidden},
 		"browser origin":      {http.MethodGet, list, map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
 		"simple text/plain":   {http.MethodPost, list, map[string]string{"Content-Type": "text/plain"}, http.StatusUnsupportedMediaType},
+		"batch without token": {http.MethodPost, list + ":batch", map[string]string{"Authorization": ""}, http.StatusUnauthorized},
+		"batch from a page":   {http.MethodPost, list + ":batch", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
+		"batch as text/plain": {http.MethodPost, list + ":batch", map[string]string{"Content-Type": "text/plain"}, http.StatusUnsupportedMediaType},
 		"no content type":     {http.MethodPost, server.URL + "/v1/downloads/x:pause", map[string]string{"Content-Type": ""}, http.StatusUnsupportedMediaType},
 		"ping without token":  {http.MethodGet, server.URL + "/v1/ping", map[string]string{"Authorization": ""}, http.StatusOK},
 		"localhost host":      {http.MethodGet, list, map[string]string{"Host": "localhost:51000"}, http.StatusOK},

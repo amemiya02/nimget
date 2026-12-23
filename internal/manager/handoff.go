@@ -32,8 +32,8 @@ func (m *Manager) AcceptHandoff(ctx context.Context, pairingID, handoffID, pairi
 
 	// Leave time for persistence inside the browser's acknowledgement window.
 	// A slow origin still gets the queue's existing URL-based name fallback.
-	inspectTimeout := min(m.opts.InspectTimeout, time.Second)
-	_, err = m.add(ctx, req, inspectTimeout, captureProof, func(ctx context.Context, item download.Item) (bool, error) {
+	inspect := m.inspectWithin(min(m.opts.InspectTimeout, time.Second))
+	_, err = m.add(ctx, req, inspect, captureProof, func(ctx context.Context, item download.Item) (bool, error) {
 		var storeErr error
 		receipt, storeErr = repo.CreateHandoff(ctx, handoff, item)
 		return receipt.Created, storeErr

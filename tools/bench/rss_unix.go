@@ -3,18 +3,19 @@
 package main
 
 import (
-	"os"
+	"os/exec"
 	"runtime"
 	"syscall"
 )
 
-const hasPeakRSS = true
-
-func peakRSS(state *os.ProcessState) int64 {
-	usage := state.SysUsage().(*syscall.Rusage)
-	rss := int64(usage.Maxrss)
-	if runtime.GOOS == "linux" {
-		rss *= 1024 // kilobytes on Linux, bytes on macOS
-	}
-	return rss
+// watchRSS returns a function that reports the peak memory of cmd once it has
+// exited.
+func watchRSS(cmd *exec.Cmd) (func() (int64, error), error) {
+	return func() (int64, error) {
+		rss := int64(cmd.ProcessState.SysUsage().(*syscall.Rusage).Maxrss)
+		if runtime.GOOS == "linux" {
+			rss *= 1024 // kilobytes on Linux, bytes on macOS
+		}
+		return rss, nil
+	}, nil
 }

@@ -1,15 +1,16 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { Events } from "@wailsio/runtime";
 import { ChevronRight, X } from "lucide-react";
 import { Desktop, Request, message } from "./api";
 import { baseName, joinPath, looksLikeCurl, looksLikeMagnet, looksLikeURL, parseOptionalConnections, parseSpeed } from "./format";
 import { useI18n } from "./i18n";
-import { Field, Modal, Segmented } from "./ui";
+import type { Notify } from "./Notices";
+import { Field, InputField, Modal, Segmented } from "./ui";
 
 export type AddPrefill = { text?: string };
 
-type BatchEntry = { url: string } & (
-  { status: "pending" } | { status: "accepted"; id: string } | { status: "rejected"; error: string }
-);
+/** Batch is a submitted list of links: how many were added, and which ones were refused and why. */
+type Batch = { added: number; refused: { url: string; error: string }[] };
 
 function originOf(url: string): string {
   try {
@@ -22,14 +23,19 @@ function originOf(url: string): string {
 
 type Props = {
   prefill: AddPrefill | null;
-  hasNewPrefill: boolean;
+  /** linkWaits is whether another link is to be added after this form is done. */
+  linkWaits: boolean;
   defaultDirectory: string;
+  notify: Notify;
+  dismiss: (notice: number) => void;
   onClose: (keepDraft: boolean) => void;
+  onReview: () => void;
   onStartNew: () => void;
 };
 
-/** AddDialog queues one download per URL line, or one from a cURL command. */
-export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, onClose, onStartNew }: Props) {
+/** AddDialog queues one download per URL line, or one from a cURL command. While it submits several links
+ * and until all are added, closing it only hides it: prefill is null then. */
+export default function AddDialog({ prefill, linkWaits, defaultDirectory, notify, dismiss, onClose, onReview, onStartNew }: Props) {
   const { t } = useI18n();
   const [text, setText] = useState(prefill?.text ?? "");
   const [headers, setHeaders] = useState<Record<string, string>>({});
@@ -45,8 +51,17 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
+  // What a submission needs to know when it ends, which can be long after its render.
+  const latest = useRef({ hidden: false, linkWaits, onStartNew, onClose });
+  latest.current = { hidden: prefill === null, linkWaits, onStartNew, onClose };
+  const report = useRef(0); // the notice about a submission that ended while the dialog was hidden
   const problem = useRef<HTMLParagraphElement>(null);
-  const [batch, setBatch] = useState<BatchEntry[] | null>(null);
+  const [batch, setBatch] = useState<Batch | null>(null);
+  /** unsent is whether the service took none of the submitted links, as far as it said. */
+  const [unsent, setUnsent] = useState(false);
+  const kept = batch !== null || unsent;
+  /** progress counts the links that have an outcome while a batch is submitted. */
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const resultId = useId();
   const resultStatus = useRef<HTMLParagraphElement>(null);
   const showResults = prefill !== null && batch !== null;
@@ -54,6 +69,10 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
   useEffect(() => {
     if (showResults && !busy) resultStatus.current?.focus();
   }, [showResults, busy]);
+  useEffect(() => {
+    if (prefill) dismiss(report.current);
+  }, [prefill, dismiss]);
+  useEffect(() => Events.On("batch", ({ data }) => setProgress((old) => old && { ...old, done: data })), []);
 
   // A pasted cURL command becomes a URL plus its headers.
   const isCurl = looksLikeCurl(text);
@@ -100,18 +119,16 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
   const expanded = expansion?.pattern === pattern ? expansion.urls : undefined;
   const batchError = expansion?.pattern === pattern ? expansion.error : undefined;
   const urls = expanded ?? lines;
-  const pendingURLs = batch?.filter((entry) => entry.status !== "accepted").map((entry) => entry.url) ?? urls;
+  const pendingURLs = batch?.refused.map((entry) => entry.url.trim()) ?? urls;
   const magnetsOnly = pendingURLs.length > 0 && pendingURLs.every(looksLikeMagnet);
   const isBatch = batch !== null || urls.length > 1;
-  const accepted = batch?.filter((entry) => entry.status === "accepted").length ?? 0;
-  const rejected = batch?.filter((entry) => entry.status === "rejected").length ?? 0;
   const valid = batch !== null
-    ? rejected > 0 && batch.every((entry) => entry.status !== "rejected" || entry.url.trim())
+    ? pendingURLs.every(Boolean)
     : urls.length > 0 && !isCurl && (!pattern || !!expanded) && (isBatch || looksLikeURL(urls[0]) || looksLikeMagnet(urls[0]));
 
   function close() {
-    if (submitting.current && batch === null) return;
-    onClose(batch !== null && (submitting.current || rejected > 0));
+    if (submitting.current && !isBatch) return;
+    onClose(submitting.current || kept);
   }
 
   async function pick() {
@@ -125,67 +142,70 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
 
   async function submit() {
     if (!valid || submitting.current) return;
+    const conns = parseOptionalConnections(connections);
+    const speedLimit = parseSpeed(limit);
+    const folder = directory || defaultDirectory;
+    const named = !isBatch && !magnetsOnly && !!fileName.trim();
+    const mistake = magnetsOnly ? "" :
+      conns === null ? t("details.connectionsError") :
+      speedLimit === null ? t("common.speedError") :
+      named && !folder ? t("add.folderNeeded") : ""; // the default one could not be read
+    if (mistake) return showError(mistake);
+
+    const requests = pendingURLs.map((url) => {
+      if (looksLikeMagnet(url)) return new Request({ url, priority, directory: directory || undefined });
+      const request = new Request({ url, priority, connections: conns!, speedLimit: speedLimit!, checksum: checksum.trim() });
+      if (Object.keys(headers).length && headerOrigin && originOf(url) === headerOrigin) request.headers = headers;
+      if (named) request.destination = joinPath(folder, fileName.trim());
+      else if (directory) request.directory = directory;
+      return request;
+    });
     submitting.current = true;
     setBusy(true);
+    setUnsent(false);
     setError("");
     try {
-      function requestFor(url: string) {
-        if (looksLikeMagnet(url)) return new Request({ url, priority, directory: directory || undefined });
-        const conns = parseOptionalConnections(connections);
-        if (conns === null) throw new Error(t("details.connectionsError"));
-        const speedLimit = parseSpeed(limit);
-        if (speedLimit === null) throw new Error(t("common.speedError"));
-        const req = new Request({
-          url, priority,
-          connections: conns,
-          speedLimit,
-          checksum: checksum.trim(),
-        });
-        if (Object.keys(headers).length && headerOrigin && originOf(url) === headerOrigin) req.headers = headers;
-        if (fileName.trim() && !isBatch) {
-          const folder = directory || defaultDirectory;
-          if (!folder) throw new Error(t("add.folderNeeded")); // the default one could not be read
-          req.destination = joinPath(folder, fileName.trim());
-        } else if (directory) {
-          req.directory = directory;
-        }
-        return req;
-      }
       if (isBatch) {
-        const entries: BatchEntry[] = batch ?? urls.map((url) => ({ url, status: "pending" }));
-        setBatch(entries);
-        const results: BatchEntry[] = [];
-        for (const entry of entries) {
-          if (entry.status === "accepted") {
-            results.push(entry);
-            continue;
-          }
-          const url = entry.url.trim();
-          try {
-            const item = await Desktop.Add(requestFor(url));
-            results.push({ url, status: "accepted", id: item.id });
-          } catch (err) {
-            results.push({ url, status: "rejected", error: message(err) });
-          }
+        setProgress({ done: 0, total: requests.length });
+        const refusals = await Desktop.AddAll(requests);
+        const refused = requests.flatMap(({ url }, i) => refusals[i] ? [{ url, error: refusals[i] }] : []);
+        const added = (batch?.added ?? 0) + requests.length - refused.length;
+        if (refused.length) {
+          setBatch({ added, refused });
+          reportIfHidden(results(added, refused.length));
+          return;
         }
-        setBatch(results);
+        notify({ kind: "ok", text: added === 1 ? t("import.added1") : t("import.added", { n: added }) });
       } else {
-        await Desktop.Add(requestFor(urls[0]));
-        onClose(false);
+        await Desktop.Add(requests[0]);
       }
+      const { hidden, linkWaits, onStartNew, onClose } = latest.current;
+      if (linkWaits && !hidden) onStartNew();
+      else onClose(false);
     } catch (err) {
-      setError(message(err));
-      requestAnimationFrame(() => problem.current?.scrollIntoView({ block: "nearest" })); // a small window may hide it
+      showError(message(err));
+      setUnsent(isBatch);
+      reportIfHidden(message(err));
     } finally {
       submitting.current = false;
       setBusy(false);
+      setProgress(null);
     }
   }
+
+  function reportIfHidden(text: string) {
+    if (latest.current.hidden) report.current = notify({ kind: "error", text, action: { label: t("add.review"), opensDialog: true, run: onReview } });
+  }
+
+  function showError(text: string) {
+    setError(text);
+    requestAnimationFrame(() => problem.current?.scrollIntoView({ block: "nearest" })); // a small window may hide it
+  }
+  const results = (added: number, refused: number) => t("add.results", { added, refused });
 
   const headerCount = Object.keys(headers).length;
   const otherOrigins = headerCount > 0 && pendingURLs.some((url) => originOf(url) !== headerOrigin);
   const optionsSet = priority !== 0 || (!magnetsOnly && (!!connections || !!limit || !!checksum));
-  const finished = batch !== null && !busy && rejected === 0;
   if (!prefill) return null;
 
   return (
@@ -194,60 +214,46 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
       onClose={close}
       footer={
         <>
-          {batch && !busy && (
+          {kept && !busy && (
             <button type="button" className="ghost" onClick={onStartNew}>
-              {t(hasNewPrefill ? "add.startNewWithLink" : "add.startNew")}
+              {t(linkWaits ? "add.startNewWithLink" : "add.startNew")}
             </button>
           )}
-          <button type="button" disabled={busy && !batch} onClick={close}>
-            {batch ? t("common.close") : t("common.cancel")}
+          <button type="button" disabled={busy && !isBatch} onClick={close}>
+            {kept || progress ? t("common.close") : t("common.cancel")}
           </button>
-          {!finished && (
-            <button type="button" className="primary" disabled={!valid || busy} onClick={submit}>
-              {batch ? t("add.retryRejected") : isBatch ? t("add.submitMany", { n: urls.length }) : t("add.submit")}
-            </button>
-          )}
+          <button type="button" className="primary" disabled={!valid} aria-disabled={busy || undefined} onClick={submit}>
+            {batch ? t("add.retryRefused") : isBatch ? t("add.submitMany", { n: urls.length }) : t("add.submit")}
+          </button>
         </>
       }
     >
+      {progress && (
+        <div className="batch-progress">
+          <p id={`${resultId}-progress`}>{t("add.submitting", progress)}</p>
+          <progress aria-labelledby={`${resultId}-progress`} max={progress.total} value={progress.done || undefined} />
+          {linkWaits && <p className="muted">{t("add.linkWaits")}</p>}
+        </div>
+      )}
       {batch ? (
         <>
-          <p role="status" tabIndex={-1} ref={resultStatus}>
-            {busy ? t("add.submitting") : t("add.batchResults", { accepted, rejected })}
-          </p>
-          <ol className="batch-results">
-            {batch.map((entry, index) => (
-              <li key={index}>
-                {entry.status === "accepted" ? (
-                  <>
-                    <strong>{t("add.accepted")}</strong>
-                    <div className="path">{entry.url}</div>
-                    <span className="hint">{t("add.acceptedTask", { id: entry.id })}</span>
-                  </>
-                ) : entry.status === "rejected" ? (
-                  <>
-                    <Field label={t("add.rejectedLink", { n: index + 1 })}>
-                      <input
-                        type="text"
-                        className="mono"
-                        value={entry.url}
-                        disabled={busy}
-                        aria-describedby={`${resultId}-error-${index}`}
-                        spellCheck={false}
-                        onChange={(event) => {
-                          const url = event.target.value;
-                          setBatch((previous) => previous?.map((result, i) => i === index ? { ...result, url } : result) ?? null);
-                        }}
-                      />
-                    </Field>
-                    <p className="form-error" id={`${resultId}-error-${index}`}>{entry.error}</p>
-                  </>
-                ) : (
-                  <div className="path">{entry.url}</div>
-                )}
-              </li>
-            ))}
-          </ol>
+          <p role="status" tabIndex={-1} ref={resultStatus}>{!busy && results(batch.added, batch.refused.length)}</p>
+          {batch.refused.map(({ url, error }, index) => (
+            <InputField
+              key={index}
+              id={`${resultId}-${index}`}
+              label={t("add.refusedLink", { n: index + 1 })}
+              error={error}
+              className="mono"
+              value={url}
+              readOnly={busy}
+              spellCheck={false}
+              onChange={(event) => {
+                const { value } = event.target;
+                setBatch((old) => old && { ...old, refused: old.refused.map((entry, i) => i === index ? { ...entry, url: value } : entry) });
+              }}
+            />
+          ))}
         </>
       ) : (
         <Field label={t("add.urls")} hint={t("add.urlsHint")}>
@@ -255,6 +261,7 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
             className="mono"
             rows={3}
             value={text}
+            readOnly={busy}
             onChange={(e) => {
               setText(e.target.value);
               if (error) setError("");
@@ -278,10 +285,10 @@ export default function AddDialog({ prefill, hasNewPrefill, defaultDirectory, on
       )}
       {headerCount > 0 && !magnetsOnly && (
         <div className="info">
-          <span className="grow" title={Object.keys(headers).join(", ")}>
-            {headerCount === 1 ? t("add.headers1", { origin: headerOrigin }) : t("add.headers", { n: headerCount, origin: headerOrigin })}
-            {otherOrigins ? ` ${t("add.headersOther")}` : ""}
-          </span>
+          <div className="grow" title={Object.keys(headers).join(", ")}>
+            <p>{headerCount === 1 ? t("add.headers1", { origin: headerOrigin }) : t("add.headers", { n: headerCount, origin: headerOrigin })}</p>
+            {otherOrigins && <p className="muted">{t("add.headersOther")}</p>}
+          </div>
           <button className="icon ghost small" onClick={() => setHeaders({})} title={t("common.remove")} aria-label={t("common.remove")}>
             <X size={14} />
           </button>

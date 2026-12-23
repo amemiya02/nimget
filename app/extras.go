@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/amemiya02/nimget/internal/batch"
@@ -129,7 +130,7 @@ func (d *Desktop) ImportQueue() (ImportResult, error) {
 		if err != nil {
 			return ImportResult{Problem: "invalid"}, nil
 		}
-		return addImported(context.Background(), reqs, m.Add), nil
+		return addImported(context.Background(), reqs, m.AddAll), nil
 	})
 }
 
@@ -152,23 +153,32 @@ func (d *Desktop) FinishLegacyImport(id string, confirm bool) (ImportResult, err
 		if err != nil {
 			return ImportResult{Problem: "invalid"}, nil
 		}
-		return addImported(context.Background(), reqs, m.Add), nil
+		return addImported(context.Background(), reqs, m.AddAll), nil
 	})
 }
 
-func addImported(ctx context.Context, reqs []download.Request, add func(context.Context, download.Request) (download.Item, error)) ImportResult {
+type addAll func(ctx context.Context, reqs []download.Request, report func(download.Item, error))
+
+func addImported(ctx context.Context, reqs []download.Request, add addAll) ImportResult {
 	res := ImportResult{Failed: []int{}}
+	var web []download.Request
+	var entries []int
 	for i, req := range reqs {
 		if magnet.IsLink(strings.TrimSpace(req.URL)) {
 			res.Failed = append(res.Failed, i+1)
-			continue
+		} else {
+			web, entries = append(web, req), append(entries, i+1)
 		}
-		if _, err := add(ctx, req); err != nil {
-			res.Failed = append(res.Failed, i+1)
-			continue
-		}
-		res.Added++
 	}
+	add(ctx, web, func(_ download.Item, err error) {
+		if err != nil {
+			res.Failed = append(res.Failed, entries[0])
+		} else {
+			res.Added++
+		}
+		entries = entries[1:]
+	})
+	slices.Sort(res.Failed)
 	return res
 }
 

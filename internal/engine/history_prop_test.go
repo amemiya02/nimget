@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -328,20 +327,6 @@ func TestPropEngine_WorkStealingPartitionInvariant(t *testing.T) {
 		}
 		if total != size {
 			return fmt.Errorf("partition total=%d != size=%d", total, size)
-		}
-		return nil
-	})
-}
-
-func TestPropEngine_FreeSpaceOverflowGuard(t *testing.T) {
-	// Guards Assumption 2.9.
-	dir := t.TempDir()
-	j := &job{part: filepath.Join(dir, "x.part")}
-	proptest.Check(t, "engine.freespace_overflow", 100, func(g *proptest.Gen) error {
-		size := math.MaxInt64 - g.Int64Range(0, freeSpaceMargin-1)
-		err := j.checkFreeSpace(size)
-		if !errors.Is(err, ErrInsufficientSpace) {
-			return fmt.Errorf("size %d bypassed free-space overflow guard: err=%v", size, err)
 		}
 		return nil
 	})

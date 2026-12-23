@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
 import { Clipboard } from "@wailsio/runtime";
-import { X, type LucideIcon } from "lucide-react";
+import { Check, X, type LucideIcon } from "lucide-react";
 import { eta } from "./format";
 import { useI18n } from "./i18n";
 
@@ -125,7 +125,15 @@ export function ConfirmModal({ title, body, confirmLabel, onCancel, onConfirm }:
   );
 }
 
-export type MenuEntry = { icon: LucideIcon; label: string; onSelect: () => void; danger?: boolean };
+export type MenuEntry = {
+  icon: LucideIcon;
+  label: string;
+  onSelect: () => void;
+  danger?: boolean;
+  /** checked makes the entry one of the choices of a MenuGroup. */
+  checked?: boolean;
+};
+export type MenuGroup = { title: string; choices: MenuEntry[] };
 /** MenuAnchor is the control that opened a menu, and the pointer position for a context menu. */
 export type MenuAnchor = { trigger: HTMLElement; x?: number; y?: number };
 
@@ -134,7 +142,7 @@ export function Menu({ id, label, anchor, entries, onClose }: {
   id?: string;
   label: string;
   anchor: MenuAnchor;
-  entries: MenuEntry[];
+  entries: (MenuEntry | MenuGroup)[];
   onClose: () => void;
 }) {
   const { trigger } = anchor;
@@ -174,6 +182,23 @@ export function Menu({ id, label, anchor, entries, onClose }: {
     trigger.focus({ preventScroll: true });
     onClose();
   };
+  const button = (entry: MenuEntry) => (
+    <button
+      key={entry.label}
+      role={entry.checked === undefined ? "menuitem" : "menuitemradio"}
+      aria-checked={entry.checked}
+      tabIndex={-1}
+      className={entry.danger ? "destructive" : ""}
+      onClick={() => {
+        dismiss();
+        entry.onSelect();
+      }}
+    >
+      <entry.icon size={16} aria-hidden="true" />
+      <span className="grow">{entry.label}</span>
+      {entry.checked && <Check size={16} aria-hidden="true" />}
+    </button>
+  );
   return (
     <div
       id={id}
@@ -211,22 +236,17 @@ export function Menu({ id, label, anchor, entries, onClose }: {
         buttons[next]?.focus();
       }}
     >
-      {entries.map((entry, i) => (
-        <div key={entry.label} role="presentation">
-          {entry.danger && i > 0 && <div className="menu-sep" role="separator" />}
-          <button
-            role="menuitem"
-            tabIndex={-1}
-            className={entry.danger ? "destructive" : ""}
-            onClick={() => {
-              dismiss();
-              entry.onSelect();
-            }}
-          >
-            <entry.icon size={16} aria-hidden="true" />
-            {entry.label}
-          </button>
+      {entries.map((entry, i) => "choices" in entry ? (
+        <div key={entry.title} role="group" aria-label={entry.title}>
+          <div className="menu-sep" role="separator" />
+          <div className="menu-title" aria-hidden="true">{entry.title}</div>
+          {entry.choices.map(button)}
         </div>
+      ) : (
+        <Fragment key={entry.label}>
+          {entry.danger && i > 0 && <div className="menu-sep" role="separator" />}
+          {button(entry)}
+        </Fragment>
       ))}
     </div>
   );

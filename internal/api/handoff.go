@@ -93,7 +93,7 @@ func (h *Handler) lookupExtensionHandoff(w http.ResponseWriter, r *http.Request)
 }
 
 func decodeHandoff(w http.ResponseWriter, r *http.Request, input any, id *string) bool {
-	if !decodeJSON(w, r, input, true) {
+	if !decodeJSON(w, r, input, 1<<20, true) {
 		return false
 	}
 	if !handoffIDPattern.MatchString(*id) {

@@ -21,6 +21,7 @@ import (
 
 type Downloads interface {
 	Add(context.Context, download.Request) (download.Item, error)
+	AddAll(ctx context.Context, reqs []download.Request, report func(download.Item, error))
 	List(context.Context) ([]download.Item, error)
 	Pause(context.Context, string) error
 	Resume(context.Context, string) error
@@ -125,6 +126,7 @@ func NewHandler(downloads Downloads, broker *Broker, cfg Config) http.Handler {
 	mux.HandleFunc("GET /v1/ping", h.ping)
 	mux.HandleFunc("GET /v1/downloads", h.list)
 	mux.HandleFunc("POST /v1/downloads", h.add)
+	mux.HandleFunc("POST /v1/downloads:batch", h.addBatch)
 	mux.HandleFunc("POST /v1/downloads/{action}", h.command)
 	mux.HandleFunc("PATCH /v1/downloads/{id}", h.update)
 	mux.HandleFunc("DELETE /v1/downloads/{id}", h.delete)
@@ -213,11 +215,11 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 
 // decode reads a JSON body strictly, answering 400 itself on failure.
 func decode(w http.ResponseWriter, r *http.Request, into any) bool {
-	return decodeJSON(w, r, into, false)
+	return decodeJSON(w, r, into, 1<<20, false)
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, into any, redact bool) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+func decodeJSON(w http.ResponseWriter, r *http.Request, into any, limit int64, redact bool) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(into); err != nil {
 		msg := "Invalid request body: " + err.Error()
@@ -243,6 +245,29 @@ func (h *Handler) add(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, item)
+}
+
+// batchResult is the outcome of one request of a batch.
+type batchResult struct {
+	Item  *download.Item `json:"item,omitempty"`
+	Error *errorBody     `json:"error,omitempty"`
+}
+
+func (h *Handler) addBatch(w http.ResponseWriter, r *http.Request) {
+	var input []download.Request
+	if !decodeJSON(w, r, &input, 16<<20, false) {
+		return
+	}
+	results := make([]batchResult, 0, len(input))
+	h.downloads.AddAll(r.Context(), input, func(item download.Item, err error) {
+		if err != nil {
+			_, body := h.describe("add download", err)
+			results = append(results, batchResult{Error: &body})
+			return
+		}
+		results = append(results, batchResult{Item: &item})
+	})
+	writeJSON(w, http.StatusOK, results)
 }
 
 func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
@@ -361,19 +386,30 @@ func writeEvent(w http.ResponseWriter, id int64, name string, value any) error {
 	return err
 }
 
+type errorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 func (h *Handler) writeCommandError(w http.ResponseWriter, action string, err error) {
+	status, body := h.describe(action, err)
+	writeError(w, status, body.Code, body.Message)
+}
+
+// describe tells a client why action failed. Unexpected errors go to the log only.
+func (h *Handler) describe(action string, err error) (status int, body errorBody) {
 	switch {
 	case errors.Is(err, download.ErrNotFound):
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "Download not found")
+		return http.StatusNotFound, errorBody{"NOT_FOUND", "Download not found"}
 	case errors.Is(err, download.ErrInvalidTransition):
-		writeError(w, http.StatusConflict, "CONFLICT", err.Error())
+		return http.StatusConflict, errorBody{"CONFLICT", err.Error()}
 	case errors.Is(err, download.ErrInvalidDownload):
-		writeError(w, http.StatusUnprocessableEntity, "INVALID_DOWNLOAD", err.Error())
+		return http.StatusUnprocessableEntity, errorBody{"INVALID_DOWNLOAD", err.Error()}
 	case errors.Is(err, download.ErrInvalidSettings):
-		writeError(w, http.StatusUnprocessableEntity, "INVALID_SETTINGS", err.Error())
+		return http.StatusUnprocessableEntity, errorBody{"INVALID_SETTINGS", err.Error()}
 	default:
 		h.log.Error(action, "err", err)
-		writeError(w, http.StatusInternalServerError, "INTERNAL", "Unable to "+action)
+		return http.StatusInternalServerError, errorBody{"INTERNAL", "Unable to " + action}
 	}
 }
 
@@ -385,5 +421,5 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
+	writeJSON(w, status, map[string]errorBody{"error": {code, message}})
 }

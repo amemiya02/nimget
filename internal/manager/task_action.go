@@ -153,7 +153,7 @@ func (m *Manager) Restart(ctx context.Context, id string) error {
 		if item.Failure != download.FailureWebPage && (item.Status != download.StatusFailed || item.Recovery != download.RecoveryRestartRequired) {
 			return fmt.Errorf("%w: this download does not require a restart", download.ErrInvalidTransition)
 		}
-		if _, err := confine(m.allowedRoots(), item.Destination); err != nil {
+		if _, err := m.confine(new(folders), item.Destination); err != nil {
 			return err
 		}
 		if err := m.discardPartial(*item); err != nil {
@@ -383,7 +383,7 @@ func (m *Manager) removeFiles(ctx context.Context, item download.Item) error {
 		return m.removeMagnetFiles(ctx, item)
 	}
 	// Re-check confinement: a symlinked ancestor may have changed since Add.
-	if _, err := confine(m.allowedRoots(), item.Destination); err != nil {
+	if _, err := m.confine(new(folders), item.Destination); err != nil {
 		return &fileCleanupError{context: "download deleted, but its files were kept", cause: err}
 	}
 	err := m.discardPartial(item)

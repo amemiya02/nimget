@@ -95,11 +95,6 @@ func (j *job) single(ctx context.Context, info probeInfo, stream *singleStream) 
 	if err := j.startOver(); err != nil {
 		return nil, nil, err
 	}
-	if info.size > 0 {
-		if err := j.checkFreeSpace(info.size); err != nil {
-			return nil, nil, err
-		}
-	}
 	f, _, err := j.createPartial(checkpoint{Version: checkpointVersion, Identity: j.identity})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create partial file: %w", err)
@@ -110,6 +105,11 @@ func (j *job) single(ctx context.Context, info probeInfo, stream *singleStream) 
 			_ = f.Close()
 		}
 	}()
+	release, err := j.claimSpace(f, info.size)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
 	if stream.first != nil {
 		// A server can advertise the full size on the Range probe but leave
 		// its body incomplete. A failed probe body does not consume any of

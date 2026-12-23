@@ -288,8 +288,9 @@ func TestRetryAfterQuietsIdleConnections(t *testing.T) {
 		t.Fatal("a refused range was reported as downloaded")
 	}
 	// Eight connections with three attempts each could send 24 requests at
-	// once, or one after another for 24 seconds.
-	if early.Load() > 6 {
+	// once, or one after another for 24 seconds. Each of the other seven may
+	// still try once, right after the server has sent it its own range.
+	if early.Load() > int64(cfg.Connections-1) {
 		t.Fatalf("%d of %d refused requests ignored Retry-After", early.Load(), refused.Load())
 	}
 	if elapsed := time.Since(began); elapsed < 1800*time.Millisecond || elapsed > 5*time.Second {

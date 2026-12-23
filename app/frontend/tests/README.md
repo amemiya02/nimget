@@ -36,11 +36,11 @@ Pop-Location
 
 The Go test seeds SQLite with 2,000 download tasks, closes the store, and opens the service on an ephemeral loopback port. Four downloads use a controlled runner that reports 64 KiB every 100 ms. The authenticated list must return every seeded ID and live progress at least as recent as the updates already observed. The other tasks are completed, failed, or paused. The exported fixture contains the actual API list response.
 
-Playwright serves the production assets and stubs the Wails transport. It replays 128 progress events from the four active tasks in round-robin order, scheduled 25 ms apart. During playback it searches by name, applies a broader case-insensitive search, clears the query, and switches between Failed, Active, and All downloads. The test checks result counts and the final progress of the first task. Regular browser tests also cover how the list grows by keyboard and scrolling, selection and actions beyond the mounted rows, focus restoration, status changes, and events that arrive during resync.
+Playwright serves the production assets and stubs the Wails transport. It replays 128 progress events from the four active tasks in round-robin order, scheduled 25 ms apart. During playback it searches by name, applies a broader case-insensitive search, clears the query, and switches between Failed, Active, and All downloads. The test checks result counts and the final progress of the first task. Regular browser tests also cover where rows are while scrolling, selection and actions on tasks without a row, focus restoration, status changes, and events that arrive during resync.
 
 ### Recorded comparison for issue #15 (historical)
 
-These measurements describe the paged list that came before the current one, which mounts 100 rows and grows. Baseline commit `1451b0ea4c548ee0cd0f9d3068eb4aa5df42bf8f`. Each side ran three times using headless Chrome 157.0.8103.51 with Playwright 1.65.1 and a 1280 × 720 viewport. The host ran Windows 11 build 26200 on an Intel Core i9-13900H with 32 GiB RAM, Go 1.27.4, and Node 26.13.1.
+These measurements describe the paged list of that time. The current list has only the rows near the viewport. Baseline commit `1451b0ea4c548ee0cd0f9d3068eb4aa5df42bf8f`. Each side ran three times using headless Chrome 157.0.8103.51 with Playwright 1.65.1 and a 1280 × 720 viewport. The host ran Windows 11 build 26200 on an Intel Core i9-13900H with 32 GiB RAM, Go 1.27.4, and Node 26.13.1.
 
 | Measurement | Baseline | With paging and memoized rows |
 | --- | ---: | ---: |

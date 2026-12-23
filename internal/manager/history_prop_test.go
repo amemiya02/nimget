@@ -90,7 +90,7 @@ func TestPropManager_ReservationsAndFreeNameMatchOracle(t *testing.T) {
 		if err := os.MkdirAll(sub, 0o755); err != nil {
 			return err
 		}
-		reserved := newReservations()
+		f, reserved := new(folders), newReservations()
 		var entries []reservation
 		n := g.IntRange(1, 35)
 		for i := range n {
@@ -112,7 +112,7 @@ func TestPropManager_ReservationsAndFreeNameMatchOracle(t *testing.T) {
 			default:
 				dest = filepath.Join(sub, fmt.Sprintf("other-%d.bin", g.IntRange(0, 8)))
 			}
-			reserved.set(id, dest, resolveDir)
+			reserved.set(id, dest, f)
 			entries = append(entries, reservation{ID: id, Destination: dest})
 		}
 		// Randomly delete some items to create holes and verify slot reclamation!
@@ -133,10 +133,10 @@ func TestPropManager_ReservationsAndFreeNameMatchOracle(t *testing.T) {
 			filepath.Join(sub, "nested", "child.bin"),
 		}
 		for _, cand := range probes {
-			gotOwner := reserved.owner(cand, resolveDir(filepath.Dir(cand)), "")
+			gotOwner := reserved.owner(cand, f.orSelf(filepath.Dir(cand)), "")
 			wantClash := false
 			for _, e := range entries {
-				if reservationsClash(e.Destination, cand) {
+				if reservationsClash(f, e.Destination, cand) {
 					wantClash = true
 					break
 				}
@@ -147,13 +147,13 @@ func TestPropManager_ReservationsAndFreeNameMatchOracle(t *testing.T) {
 		}
 
 		// freeName must return the same lowest free name as the oracle.
-		gotDest, err := reserved.freeName(sub, "archive.zip", "")
+		gotDest, err := reserved.freeName(sub, f.orSelf(sub), "archive.zip", "")
 		if err != nil {
 			return err
 		}
 		wantDest, err := freeName(sub, "archive.zip", func(p string) bool {
 			for _, e := range entries {
-				if reservationsClash(e.Destination, p) {
+				if reservationsClash(f, e.Destination, p) {
 					return true
 				}
 			}
@@ -181,7 +181,7 @@ func TestPropManager_ConfineRejectsDanglingSymlinkEscape(t *testing.T) {
 		if err := os.MkdirAll(allowed, 0o755); err != nil {
 			return err
 		}
-		roots, err := resolveRoots([]string{allowed})
+		roots, err := new(folders).resolveRoots([]string{allowed})
 		if err != nil {
 			return err
 		}
@@ -191,10 +191,10 @@ func TestPropManager_ConfineRejectsDanglingSymlinkEscape(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			return err
 		}
-		if dest, err := confine(roots, link); err == nil {
+		if dest, err := new(folders).confine(roots, link); err == nil {
 			return fmt.Errorf("confine accepted dangling symlink escape %q -> %q (got %q)", link, target, dest)
 		}
-		if dest, err := confine(roots, filepath.Join(link, "nested.bin")); err == nil {
+		if dest, err := new(folders).confine(roots, filepath.Join(link, "nested.bin")); err == nil {
 			return fmt.Errorf("confine accepted child under dangling symlink %q (got %q)", link, dest)
 		}
 		return nil

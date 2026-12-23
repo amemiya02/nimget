@@ -163,6 +163,8 @@ Set per-download priority, connections, and speed limit with `add` or `set`, or 
 
 When a web download loses its connection, the server answers 408, 429, 502, 503 or 504, or a web page such as the login page of a Wi-Fi network comes instead of the file, NimGet keeps the partial data and tries again by itself: after 10 seconds, then 20, 40 and so on, at most 10 minutes apart. Getting further than before resets the wait. After a little over an hour without that, the download fails. While it waits it is `queued`, with the cause in `error` and the next attempt in `retryAt`. Retrying it starts it at once.
 
+NimGet starts a download only if the disk has room for what is still missing, next to what the other running downloads still need. While something downloads, the computer does not go to sleep by itself on Windows and macOS; the display may still turn off.
+
 **Download details** shows the destination, progress, current status, and recovery guidance for failed tasks. Retry after fixing disk-space, folder permission, or network problems. If the website requires a fresh link or session, use **Refresh download link** on the same task.
 
 Site passwords are shown as `********` by `settings get`; sending that value back keeps the stored password.
@@ -178,6 +180,7 @@ Every endpoint except `/v1/ping` requires `Authorization: Bearer <token>`. Comma
 | `GET` | `/v1/ping` | `{"status":"ok"}` |
 | `GET` | `/v1/downloads` | Lists downloads with live progress. |
 | `POST` | `/v1/downloads` | Body `{"url":"...","destination":"/absolute/path"}`, or `"directory"` or neither for a server-named file; optional `priority` (`-1`, `0`, `1`), `connections`, `speedLimit`, `checksum`, `headers`. For a magnet URL, send only `url` and optionally `directory` and `priority`. Returns `202` with the queued item. |
+| `POST` | `/v1/downloads:batch` | Body: an array of the objects above, at most 16 MiB. Adds each on its own, in order. Returns `200` with one entry per object: `{"item":{...}}` or `{"error":{"code":"...","message":"..."}}`. |
 | `POST` | `/v1/downloads/{id}:pause` | Pauses a queued or running download. `204` |
 | `POST` | `/v1/downloads/{id}:resume` | Requeues a paused download. `204` |
 | `POST` | `/v1/downloads/{id}:retry` | Requeues a failed download, or starts one that waits for an automatic retry. `204` |

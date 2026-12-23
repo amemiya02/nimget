@@ -59,8 +59,9 @@ Run on macOS and Windows after changes to `app/`, using the startup steps in
 
 - [ ] Add `https://…/img[001-005].jpg`: the dialog shows "Batch pattern: 5 URLs" and queues five downloads.
 - [ ] Export writes a JSON file without cookies; Import of that file, and of a text file of URLs, queues them again.
-- [ ] Settings → Downloads → "When the queue finishes: Sleep" with a short download: a 30 s countdown appears when the queue empties; Cancel stops it; letting it run puts the computer to sleep once, and the choice resets to "Do nothing".
-- [ ] Settings → Downloads → "When the queue finishes: Shut down" shows the same countdown (cancel it, or test on a VM).
+- [ ] ••• → When the queue finishes → Sleep with a short download: the sidebar says "Sleeps when done" with a Cancel button, and a 30 s countdown appears when the queue empties; Cancel stops it; letting it run puts the computer to sleep once, and the choice resets to "Do nothing".
+- [ ] ••• → When the queue finishes → Shut down shows the same countdown (cancel it, or test on a VM).
+- [ ] While a download runs, `powercfg /requests` (Windows, as administrator) or `pmset -g assertions` (macOS) lists NimGet; once the queue is empty it does not.
 - [ ] "Open files when they finish" opens each completed file.
 
 ## HLS

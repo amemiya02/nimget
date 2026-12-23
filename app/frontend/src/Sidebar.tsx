@@ -1,9 +1,10 @@
 import type { Ref } from "react";
-import { ArrowDownToLine, CircleAlert, CircleCheck, Layers, Pause, Plus, Settings, type LucideIcon } from "lucide-react";
+import { ArrowDownToLine, CircleAlert, CircleCheck, Layers, Moon, Pause, Plus, Power, Settings, X, type LucideIcon } from "lucide-react";
 import { eta, speed } from "./format";
 import { useI18n } from "./i18n";
 import { Status } from "./api";
 import { isMac } from "./theme";
+import { useFocusFallback } from "./ui";
 import { useQueueSpeed, type QueueFilter, type QueueStore, type QueueStructure } from "./useQueue";
 
 const filters: { id: QueueFilter; icon: LucideIcon }[] = [
@@ -14,7 +15,7 @@ const filters: { id: QueueFilter; icon: LucideIcon }[] = [
   { id: "failed", icon: CircleAlert },
 ];
 
-export default function Sidebar({ queue, structure, filter, onFilter, disabled, onAdd, addButton, onSettings }: {
+export default function Sidebar({ queue, structure, filter, onFilter, disabled, onAdd, addButton, whenDone, onCancelWhenDone, onSettings }: {
   queue: QueueStore;
   structure: QueueStructure;
   filter: QueueFilter;
@@ -22,6 +23,8 @@ export default function Sidebar({ queue, structure, filter, onFilter, disabled, 
   disabled: boolean;
   onAdd: () => void;
   addButton: Ref<HTMLButtonElement>;
+  whenDone: string;
+  onCancelWhenDone: () => void;
   onSettings: () => void;
 }) {
   const { t } = useI18n();
@@ -46,11 +49,26 @@ export default function Sidebar({ queue, structure, filter, onFilter, disabled, 
         ))}
       </nav>
       {structure.loaded && <Speed queue={queue} structure={structure} />}
+      {whenDone && <Armed action={whenDone} onCancel={onCancelWhenDone} />}
       <button className="nav-item" onClick={onSettings} title={`${t("nav.settings")} (${command},)`}>
         <Settings size={16} />
         {t("nav.settings")}
       </button>
     </aside>
+  );
+}
+
+/** Armed says what the computer does when the queue finishes, and takes it back. */
+function Armed({ action, onCancel }: { action: string; onCancel: () => void }) {
+  const { t } = useI18n();
+  const { ref } = useFocusFallback<HTMLDivElement>();
+  const Icon = action === "sleep" ? Moon : Power;
+  return (
+    <div ref={ref} className="when-done" role="status">
+      <Icon size={14} aria-hidden="true" />
+      <span className="grow">{t(`whenDone.armed.${action}` as "whenDone.armed.sleep")}</span>
+      <button className="icon ghost small" aria-label={t("common.cancel")} title={t("common.cancel")} onClick={onCancel}><X size={14} /></button>
+    </div>
   );
 }
 
@@ -89,15 +107,16 @@ function Speed({ queue, structure }: { queue: QueueStore; structure: QueueStruct
   );
 }
 
-/** Sparkline draws the last minute of the total speed. */
+/** Sparkline draws the total speed over the last minute, with now at the right edge. */
 function Sparkline({ values }: { values: number[] }) {
-  // The line starts at the first real sample, so a fresh start is not a long flat line.
-  const shown = values.slice(Math.max(0, values.findIndex((v) => v > 0) - 1));
-  const peak = Math.max(1, ...shown);
-  const line = shown.map((v, i) => `${(i / (shown.length - 1)) * 100},${31 - (v / peak) * 30}`).join(" ");
+  const start = Math.max(0, values.findIndex((v) => v > 0) - 1); // nothing ran before this
+  const peak = Math.max(...values);
+  const span = Math.max(20, values.length - 1 - start); // seconds; a fresh start is not a spike at the edge
+  const x = (i: number) => 100 - ((values.length - 1 - i) / span) * 100;
+  const line = values.slice(start).map((v, i) => `${x(start + i)},${31 - (v / peak) * 30}`).join(" ");
   return (
     <svg className="sparkline" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
-      <polygon points={`0,32 ${line} 100,32`} />
+      <polygon points={`${x(start)},32 ${line} 100,32`} />
       <polyline points={line} />
     </svg>
   );

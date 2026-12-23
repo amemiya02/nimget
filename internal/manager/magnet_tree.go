@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/amemiya02/nimget/internal/diskspace"
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/magnet"
 	"github.com/amemiya02/nimget/internal/partialfile"
@@ -226,7 +227,24 @@ func (t *magnetTree) openLeaf(parent *os.Root, leaf string, entry download.Magne
 	return file, nil
 }
 
-func (t *magnetTree) create(entries []download.MagnetEntry) error {
+// missing measures how much disk space the files lack.
+func (t *magnetTree) missing() (bytes int64, err error) {
+	for rel, entry := range t.entries {
+		if entry.Size == 0 {
+			continue
+		}
+		file, err := t.openFile(rel, false)
+		if err != nil {
+			return 0, err
+		}
+		bytes += diskspace.Missing(file, entry.Size)
+		_ = file.Close()
+	}
+	return bytes, nil
+}
+
+// create makes the folders and files, and tells space what each file got.
+func (t *magnetTree) create(entries []download.MagnetEntry, space *magnetSpace) error {
 	roots := map[string]*os.Root{"": t.root}
 	opened := make([]*os.Root, 0)
 	defer func() {
@@ -256,17 +274,20 @@ func (t *magnetTree) create(entries []download.MagnetEntry) error {
 			roots[entry.Path] = child
 			opened = append(opened, child)
 			entry.ID = actual.ID
+			entries[i], t.entries[entry.Path] = entry, entry
 		} else {
 			file, actual, err := partialfile.OpenRooted(parent, leaf, true, true)
 			if err != nil {
 				return err
 			}
 			entry.ID = actual.ID
-			if err := file.Close(); err != nil {
+			entries[i], t.entries[entry.Path] = entry, entry // a failure must find it again
+			err = diskspace.Allocate(file, entry.Size)
+			space.missing.Add(diskspace.Missing(file, entry.Size) - entry.Size)
+			if err := errors.Join(err, file.Close()); err != nil {
 				return err
 			}
 		}
-		entries[i], t.entries[entry.Path] = entry, entry
 	}
 	for i := len(opened) - 1; i >= 0; i-- {
 		if err := partialfile.SyncRoot(opened[i]); err != nil {

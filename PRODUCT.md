@@ -43,7 +43,9 @@ returns a durable task receipt. No accounts, no hosted services, no telemetry.
   search, arrows move, Space pauses or resumes, Enter opens, Delete removes.
 - Queues can reach thousands of tasks; the list is one scrollable view, grouped by
   status.
-- Completion actions (open, sleep, shut down) run after a 30-second countdown.
+- Completion actions (open, sleep, shut down) run after a 30-second countdown. The
+  window shows an armed sleep or shutdown until then. The computer does not go to sleep
+  by itself while something downloads.
 - The extension popup reports pairing status and capture settings. The extension
   pairs by itself; with automatic connection off, the user confirms a code shown in
   the browser on the desktop.

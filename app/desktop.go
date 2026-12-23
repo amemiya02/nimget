@@ -31,12 +31,14 @@ const (
 	eventClipboard = "clipboard" // a copied URL, magnet link, or curl command
 	eventStopped   = "stopped"   // the service stopped; re-read State
 	eventUpdate    = "update"    // update.Release: a newer version exists
+	eventBatch     = "batch"     // how many requests of AddAll have an outcome
 )
 
 func init() {
 	application.RegisterEvent[download.Event](eventDownload)
 	application.RegisterEvent[string](eventClipboard)
 	application.RegisterEvent[update.Release](eventUpdate)
+	application.RegisterEvent[int](eventBatch)
 }
 
 var errNotRunning = errors.New("the download service is not running")
@@ -181,22 +183,48 @@ func (d *Desktop) Add(req download.Request) (download.Item, error) {
 		return download.Item{}, err
 	}
 	item, err := m.Add(context.Background(), req)
-	if err != nil && magnet.IsLink(strings.TrimSpace(req.URL)) {
-		switch {
-		case errors.Is(err, magnet.ErrInvalidLink):
-			err = errors.New(d.tr("Enter a magnet link with a complete BitTorrent v1 or v2 info hash."))
-		case errors.Is(err, magnet.ErrInvalidTracker):
-			err = errors.New(d.tr("Use a magnet link with valid HTTP, HTTPS, or UDP tracker addresses."))
-		case errors.Is(err, download.ErrInvalidDownload):
-			err = errors.New(d.tr("Choose a save folder NimGet can use for this magnet download."))
-		default:
-			if d.log != nil {
-				d.log.Warn("add magnet download", "err", err)
-			}
-			err = errors.New(d.tr("Could not queue the magnet download. Try again."))
-		}
+	return item, d.addError(req, err)
+}
+
+// addError explains why req was not added.
+func (d *Desktop) addError(req download.Request, err error) error {
+	switch {
+	case err == nil || !magnet.IsLink(strings.TrimSpace(req.URL)):
+		return err
+	case errors.Is(err, magnet.ErrInvalidLink):
+		return errors.New(d.tr("Enter a magnet link with a complete BitTorrent v1 or v2 info hash."))
+	case errors.Is(err, magnet.ErrInvalidTracker):
+		return errors.New(d.tr("Use a magnet link with valid HTTP, HTTPS, or UDP tracker addresses."))
+	case errors.Is(err, download.ErrInvalidDownload):
+		return errors.New(d.tr("Choose a save folder NimGet can use for this magnet download."))
 	}
-	return item, err
+	if d.log != nil {
+		d.log.Warn("add magnet download", "err", err)
+	}
+	return errors.New(d.tr("Could not queue the magnet download. Try again."))
+}
+
+// AddAll queues reqs in their order. It returns why each one was refused, or
+// "" for one that was added, and emits the number of outcomes known so far.
+func (d *Desktop) AddAll(reqs []download.Request) ([]string, error) {
+	m, err := d.manager()
+	if err != nil {
+		return nil, err
+	}
+	refusals := make([]string, 0, len(reqs))
+	shown := time.Now()
+	m.AddAll(context.Background(), reqs, func(_ download.Item, err error) {
+		refusal := ""
+		if err := d.addError(reqs[len(refusals)], err); err != nil {
+			refusal = err.Error()
+		}
+		refusals = append(refusals, refusal)
+		if now := time.Now(); now.Sub(shown) >= 100*time.Millisecond {
+			shown = now
+			d.app.Event.Emit(eventBatch, len(refusals))
+		}
+	})
+	return refusals, nil
 }
 
 func (d *Desktop) Pause(id string) error {

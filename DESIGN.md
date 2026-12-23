@@ -186,17 +186,29 @@ meanwhile and no other request is open.
 
 ### 3.5 Disk
 
-Free-space precheck (`size + 64MiB`) before starting, then physical preallocation:
+`internal/diskspace` serves web and magnet downloads alike. Before a download starts or
+resumes it must *claim* the space that its files still lack, plus a margin of 64 MiB.
+Running downloads count against each other: on most file systems a partial file takes its
+space only as it is written, so free space alone would promise the same bytes twice. A
+download whose files lack nothing always runs. HLS and a transfer of unknown size have
+nothing to claim. Each volume has its own lock, because a network share may not answer.
+
+A new partial file that is written out of order, staged magnet files included, then gets
+its length:
 
 | Platform | Call |
 |---|---|
 | darwin | `fcntl(F_PREALLOCATE, F_ALLOCATEALL)` |
-| windows | `SetFilePointerEx` + `SetEndOfFile`, sparse flag left off |
+| windows | `FSCTL_SET_SPARSE`, then `SetEndOfFile` |
 | linux | `fallocate(0, 0, size)` |
 | fallback | `Truncate(size)` |
 
-Deliberately **not** using Windows `SetFileValidData`: it requires a privilege and can
-expose stale disk contents. `fsync` on checkpoint only, never per write, and no checkpoint
+On Windows the file is sparse while it is partial. Segments write at far offsets, and in a
+plain file NTFS first fills everything before such an offset with zeros while all other
+writes wait. Files below 1 MiB stay plain, because a sparse file takes its space in steps
+of 64 KiB. A complete file is made plain again before it gets its name, because Windows
+does not mount a sparse disk image. `SetFileValidData` would also avoid the zeros, but it
+needs a privilege and can expose stale disk contents. `fsync` on checkpoint only, never per write, and no checkpoint
 while no byte arrives. A final checkpoint is written on cancel.
 
 ### 3.6 Salvaged from the existing implementation
@@ -358,7 +370,8 @@ verified metadata, then reserve that path using the existing collision suffix fo
 generated names. Check for overlaps between a reserved directory and other tasks'
 destinations. Validate the entire file manifest before opening staging storage,
 including paths that escape the staging root and names that collide on the target
-filesystem. Keep staging on the destination volume and scope all writes to it.
+filesystem. Keep staging on the destination volume, claim the space its files lack (3.5) before use,
+and scope all writes to it.
 
 When piece verification finishes, flush the output, apply the existing quarantine
 behavior to payload files, and close storage handles. Persist a pending publication
@@ -464,6 +477,8 @@ any state -> deleted (optionally removing the file)
   transitions and asynchronously every 5 s, never under an engine lock. SQLite runs in
   WAL mode with `synchronous=NORMAL` and a `busy_timeout`.
 - Store errors are logged and surfaced; a failing store never produces a hot retry loop.
+- The computer does not go to sleep by itself while a job runs, or during
+  `nimget download`. The display may still turn off. This works on macOS and Windows.
 
 ### 4.2 Scheduling
 
@@ -510,6 +525,7 @@ Loopback HTTP + JSON for commands. **Server-Sent Events for progress** — stdli
 GET    /v1/ping
 GET    /v1/downloads                 list
 POST   /v1/downloads                 add
+POST   /v1/downloads:batch           add many; one outcome for each, in order
 POST   /v1/downloads/{id}:pause
 POST   /v1/downloads/{id}:resume
 POST   /v1/downloads/{id}:retry

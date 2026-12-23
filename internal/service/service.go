@@ -17,6 +17,7 @@ import (
 	"github.com/amemiya02/nimget/internal/engine"
 	"github.com/amemiya02/nimget/internal/manager"
 	"github.com/amemiya02/nimget/internal/netproxy"
+	"github.com/amemiya02/nimget/internal/power"
 	"github.com/amemiya02/nimget/internal/secrets"
 	"github.com/amemiya02/nimget/internal/store"
 )
@@ -139,6 +140,7 @@ func New(cfg Config) (*Service, error) {
 		MagnetStallTimeout:          cfg.MagnetStallTimeout,
 		Logger:                      cfg.Logger,
 		DownloadRoots:               cfg.DownloadRoots,
+		KeepAwake:                   power.KeepAwake,
 	})
 	if err != nil {
 		_ = db.Close()

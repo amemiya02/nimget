@@ -177,6 +177,6 @@ Measure-Command { aria2c --no-conf -x6 -s6 -k1M --file-allocation=none -d $env:T
 Get-FileHash "$env:TEMP\old.bin","$env:TEMP\current.bin","$env:TEMP\aria.bin"
 ```
 
-For uncapped loopback, start the fixture with `-serve 512 -rate 0`. Use eight connections for NimGet and aria2, and time `curl.exe -fLsS -o curl.bin $url` as the single-connection baseline. The standalone `tools/bench` comparison reports the fastest of three runs, and the CI gate checks peak RSS on Unix.
+For uncapped loopback, start the fixture with `-serve 512 -rate 0`. Use eight connections for NimGet and aria2, and time `curl.exe -fLsS -o curl.bin $url` as the single-connection baseline. The standalone `tools/bench` comparison reports the fastest of three runs, and the gate checks peak RSS on every platform.
 
 For a public complete-file comparison, repeat the command pattern with eight connections and the [Node.js Windows x64 ZIP](https://nodejs.org/dist/v24.11.1/node-v24.11.1-win-x64.zip). For the single-connection aria2 baseline, omit `-x`, `-s`, and `-k`. Compare every result with the published SHA-256.

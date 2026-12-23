@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/amemiya02/nimget/internal/diskspace"
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/magnet"
 	"github.com/amemiya02/nimget/internal/partialfile"
@@ -67,7 +69,7 @@ func (m *Manager) addMagnet(ctx context.Context, req download.Request) (download
 	if name = sanitizeFilename(name); name == "" {
 		name = source.PreferredHash()
 	}
-	now := m.opts.Now().UTC()
+	now := m.addedAt()
 	item := download.Item{
 		ID: id, URL: publicURL, Name: name, Directory: dir, SourceKind: download.SourceMagnet, Magnet: &source,
 		Status: download.StatusQueued, Priority: req.Priority, Total: -1, CreatedAt: now, UpdatedAt: now,
@@ -83,7 +85,7 @@ func (m *Manager) addMagnet(ctx context.Context, req download.Request) (download
 }
 
 func (m *Manager) confineMagnetDirectory(dir string) (string, error) {
-	probe, err := confine(m.allowedRoots(), filepath.Join(dir, ".nimget-directory-check"))
+	probe, err := m.confine(new(folders), filepath.Join(dir, ".nimget-directory-check"))
 	if err != nil {
 		return "", err
 	}
@@ -122,15 +124,11 @@ func (m *Manager) runMagnet(ctx context.Context, t *task, item download.Item) er
 	}
 	j := t.job
 	var name string
-	var root *os.Root
+	var out magnetOutput
+	var payload magnet.StagedPayload
 	var manifest magnet.Manifest
-	var stage download.MagnetObject
-	defer func() {
-		if root != nil {
-			_ = root.Close()
-		}
-	}()
-	return m.magnets.Run(ctx, *item.Magnet,
+	defer func() { out.close() }()
+	err := m.magnets.Run(ctx, *item.Magnet,
 		func(verified download.TorrentIdentity) error {
 			return m.reconcileMagnetIdentity(ctx, t, verified)
 		},
@@ -161,9 +159,8 @@ func (m *Manager) runMagnet(ctx context.Context, t *task, item download.Item) er
 					}
 				}
 			}
-			var payload magnet.StagedPayload
 			var err error
-			root, payload, stage, err = m.prepareMagnet(ctx, t, name, verified, entries, metadata)
+			out, payload, err = m.prepareMagnet(ctx, t, name, verified, entries, metadata)
 			manifest = verified
 			return payload, err
 		},
@@ -174,20 +171,62 @@ func (m *Manager) runMagnet(ctx context.Context, t *task, item download.Item) er
 			return m.checkpointMagnetMetadata(t, metadata)
 		},
 		func() error {
-			return m.publishMagnet(ctx, t, root, stage, name, manifest, item.URL)
+			return m.publishMagnet(ctx, t, out.root, out.stage, name, manifest, item.URL)
 		})
+	if payload != nil {
+		t.untouched = ""
+		if payload.Untouched() {
+			t.untouched = out.stage.Name
+		}
+	}
+	return err
 }
 
-// prepareMagnet reserves the output name and opens the staged payload. Creating
-// thousands of files takes a while, so only the bookkeeping holds the lock.
-func (m *Manager) prepareMagnet(ctx context.Context, t *task, name string, manifest magnet.Manifest, entries []download.MagnetEntry, metadata []byte) (_ *os.Root, _ magnet.StagedPayload, _ download.MagnetObject, err error) {
-	none := download.MagnetObject{}
+// magnetOutput is what a running magnet holds until its files are in place.
+type magnetOutput struct {
+	root  *os.Root
+	stage download.MagnetObject
+	space *magnetSpace
+}
+
+func (o *magnetOutput) close() {
+	if o.space != nil && o.space.release != nil {
+		o.space.release()
+	}
+	if o.root != nil {
+		_ = o.root.Close()
+	}
+}
+
+// magnetSpace claims the disk space that the staged files of a magnet lack.
+type magnetSpace struct {
+	dir     string
+	total   int64
+	job     *job
+	missing atomic.Int64 // when the files were last measured
+	release func()
+}
+
+// claim sets how many bytes the files lack, and reports download.ErrDiskSpace
+// if the disk has no room for them. Later calls only correct the number.
+func (s *magnetSpace) claim(missing int64) (err error) {
+	s.missing.Store(missing)
+	if s.release == nil {
+		s.release, err = diskspace.Claim(s.dir, func() int64 {
+			return min(s.missing.Load(), s.total-s.job.completed.Load())
+		})
+	}
+	return err
+}
+
+// prepareMagnet reserves the output name and the disk space, and opens the
+// staged payload. Creating thousands of files takes a while, so only the
+// bookkeeping holds the lock.
+func (m *Manager) prepareMagnet(ctx context.Context, t *task, name string, manifest magnet.Manifest, entries []download.MagnetEntry, metadata []byte) (out magnetOutput, payload magnet.StagedPayload, err error) {
 	item, dir, err := m.reserveMagnet(ctx, t, name, entries)
 	if err != nil {
-		return nil, nil, none, err
+		return out, nil, err
 	}
-	var root *os.Root
-	var payload magnet.StagedPayload
 	var stage *download.MagnetObject
 	var fresh bool
 	defer func() {
@@ -198,40 +237,36 @@ func (m *Manager) prepareMagnet(ctx context.Context, t *task, name string, manif
 			_ = payload.Close()
 		}
 		if fresh {
-			_ = removeMagnetObject(context.WithoutCancel(ctx), root, stage)
+			_ = removeMagnetObject(context.WithoutCancel(ctx), out.root, stage)
 		}
-		if root != nil {
-			_ = root.Close()
-		}
+		out.close()
+		out, payload = magnetOutput{}, nil
 		m.mu.Lock()
-		m.reserved.set(item.ID, t.item.Destination, resolveDir)
+		m.reserved.set(item.ID, t.item.Destination, new(folders))
 		m.mu.Unlock()
 	}()
 	if item.Magnet.Stage == nil {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, nil, none, err
+			return out, nil, err
 		}
 	}
-	root, err = os.OpenRoot(dir)
+	out.space = &magnetSpace{dir: dir, total: manifest.Total, job: t.job}
+	out.root, err = os.OpenRoot(dir)
 	if err != nil {
-		return nil, nil, none, err
+		return out, nil, err
 	}
 	if manifest.Directory {
-		payload, stage, fresh, err = openMagnetDirectoryStage(root, item.Magnet.Stage, manifest, entries)
+		payload, stage, fresh, err = openMagnetDirectoryStage(out.root, item.Magnet.Stage, manifest, entries, out.space, t.untouched)
 	} else {
-		var file *os.File
-		file, stage, fresh, err = openMagnetStage(root, item.Magnet.Stage)
-		if err == nil {
-			payload = magnet.NewFileStorage(manifest, file, !fresh)
-		}
+		payload, stage, fresh, err = openMagnetStage(out.root, item.Magnet.Stage, manifest, out.space, t.untouched)
 	}
 	if err != nil {
-		return nil, nil, none, err
+		return out, nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, nil, none, err
+		return out, payload, err
 	}
 	destination := item.Destination
 	item = t.view()
@@ -241,11 +276,12 @@ func (m *Manager) prepareMagnet(ctx context.Context, t *task, name string, manif
 	item.Destination, item.Name, item.Total = destination, filepath.Base(destination), manifest.Total
 	item.Phase, item.UpdatedAt = download.PhaseWaitingPeers, m.opts.Now().UTC()
 	if err := m.repo.UpdateMagnetCheckpoint(ctx, item); err != nil {
-		return nil, nil, none, err
+		return out, payload, err
 	}
 	t.job.total.Store(manifest.Total)
 	m.commit(item, false)
-	return root, payload, *stage, nil
+	out.stage = *stage
+	return out, payload, nil
 }
 
 // reserveMagnet returns the task with its destination chosen and reserved, and
@@ -269,11 +305,11 @@ func (m *Manager) reserveMagnet(ctx context.Context, t *task, name string, entri
 	if err := confineMagnetEntries(item.Destination, entries); err != nil {
 		return item, "", err
 	}
-	m.reserved.set(item.ID, item.Destination, resolveDir)
+	m.reserved.set(item.ID, item.Destination, new(folders))
 	return item, dir, nil
 }
 
-func openMagnetStage(root *os.Root, stage *download.MagnetObject) (*os.File, *download.MagnetObject, bool, error) {
+func openMagnetStage(root *os.Root, stage *download.MagnetObject, manifest magnet.Manifest, space *magnetSpace, untouched string) (magnet.StagedPayload, *download.MagnetObject, bool, error) {
 	rootID, err := partialfile.RootIdentity(root)
 	if err != nil {
 		return nil, nil, false, err
@@ -288,23 +324,42 @@ func openMagnetStage(root *os.Root, stage *download.MagnetObject) (*os.File, *do
 				file.Close()
 				return nil, nil, false, errors.New("the staged magnet file was replaced; move the replacement aside and retry")
 			}
-			return file, stage, false, nil
+			info, err := file.Stat()
+			if err == nil {
+				err = space.claim(diskspace.Missing(file, space.total))
+			}
+			if err == nil {
+				err = diskspace.Allocate(file, space.total)
+			}
+			if err != nil {
+				file.Close()
+				return nil, nil, false, err
+			}
+			_ = space.claim(diskspace.Missing(file, space.total))
+			// Earlier versions left the file empty until the first byte came.
+			recheck := info.Size() != 0 && stage.Name != untouched
+			return magnet.NewFileStorage(manifest, file, recheck), stage, false, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, nil, false, err
 		}
+	}
+	if err := space.claim(space.total); err != nil {
+		return nil, nil, false, err
 	}
 	name := ".nimget-magnet-" + rand.Text() + ".part"
 	file, object, err := partialfile.OpenRooted(root, name, true, true)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if err := partialfile.SyncRoot(root); err != nil {
+	if err := errors.Join(diskspace.Allocate(file, space.total), partialfile.SyncRoot(root)); err != nil {
 		file.Close()
 		_ = root.Remove(name)
 		return nil, nil, false, err
 	}
-	return file, &download.MagnetObject{RootID: rootID, Name: name, ID: object.ID}, true, nil
+	_ = space.claim(diskspace.Missing(file, space.total))
+	stage = &download.MagnetObject{RootID: rootID, Name: name, ID: object.ID}
+	return magnet.NewFileStorage(manifest, file, false), stage, true, nil
 }
 
 func (m *Manager) checkpointMagnetMetadata(t *task, metadata []byte) error {
@@ -323,11 +378,11 @@ func (m *Manager) magnetDestination(id, dir, name string) (string, error) {
 	if m.reserved.around(dir, id) != "" {
 		return "", download.ErrDestinationBusy
 	}
-	dest, err := m.reserved.freeName(dir, name, id)
+	dest, err := m.reserved.freeName(dir, dir, name, id)
 	if err != nil {
 		return "", err
 	}
-	return confine(m.allowedRoots(), dest)
+	return m.confine(new(folders), dest)
 }
 
 func (m *Manager) reportMagnet(ctx context.Context, t *task, j *job, phase download.Phase, progress download.Progress) {

@@ -25,6 +25,9 @@ type task struct {
 	// time, so any received byte would not do.
 	failures int
 	best     int64
+	// untouched names the staged files of a magnet while they are known to hold
+	// nothing. The next attempt need not hash them. Only the runner uses it.
+	untouched string
 }
 
 // view returns the item with live progress.
@@ -54,9 +57,9 @@ func (m *Manager) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	resolve := resolveDirs()
+	f := new(folders)
 	for _, item := range items {
-		m.reserved.set(item.ID, item.Destination, resolve)
+		m.reserved.set(item.ID, item.Destination, f)
 		m.apply(item)
 	}
 	return nil
@@ -78,7 +81,7 @@ func (m *Manager) apply(item download.Item) {
 	t.item = item
 	// A magnet reserves its name before it is stored.
 	if item.Destination != "" {
-		m.reserved.set(item.ID, item.Destination, resolveDir)
+		m.reserved.set(item.ID, item.Destination, new(folders))
 	}
 	if j := t.job; j != nil {
 		if stopped {

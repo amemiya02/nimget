@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/amemiya02/nimget/internal/diskspace"
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/magnet"
 	"github.com/amemiya02/nimget/internal/partialfile"
@@ -87,6 +88,7 @@ func sealMagnetFile(ctx context.Context, root *os.Root, stage *download.MagnetOb
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	diskspace.Seal(file)
 	if err := quarantine.MarkRooted(root, file, stage.Name, source); err != nil {
 		return err
 	}

@@ -1,5 +1,5 @@
-// Package power puts the computer to sleep or shuts it down when the queue
-// is done. It runs the platform's own tools, so no privileges beyond the
+// Package power keeps the computer awake during downloads, and puts it to sleep
+// or shuts it down when the queue is done. For that it runs the platform's own tools, so no privileges beyond the
 // user's are needed.
 package power
 

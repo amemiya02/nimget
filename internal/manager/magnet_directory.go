@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/amemiya02/nimget/internal/diskspace"
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/magnet"
 	"github.com/amemiya02/nimget/internal/partialfile"
@@ -20,7 +21,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manifest magnet.Manifest, entries []download.MagnetEntry) (magnet.StagedPayload, *download.MagnetObject, bool, error) {
+func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manifest magnet.Manifest, entries []download.MagnetEntry, space *magnetSpace, untouched string) (magnet.StagedPayload, *download.MagnetObject, bool, error) {
 	rootID, err := partialfile.RootIdentity(root)
 	if err != nil {
 		return nil, nil, false, err
@@ -35,11 +36,19 @@ func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manif
 				_ = tree.Close()
 				return nil, nil, false, errors.Join(errors.New("the staged magnet directory changed"), err)
 			}
-			return directoryStorage(manifest, tree, stage.Entries, false), stage, false, nil
+			missing, err := tree.missing()
+			if err = errors.Join(err, space.claim(missing)); err != nil {
+				_ = tree.Close()
+				return nil, nil, false, err
+			}
+			return directoryStorage(manifest, tree, stage.Entries, stage.Name == untouched), stage, false, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, nil, false, err
 		}
+	}
+	if err := space.claim(space.total); err != nil {
+		return nil, nil, false, err
 	}
 	name := ".nimget-magnet-" + rand.Text() + ".part"
 	if err := root.Mkdir(name, 0o700); err != nil {
@@ -51,7 +60,7 @@ func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manif
 	}
 	stage = &download.MagnetObject{RootID: rootID, Name: name, ID: actual.ID, Directory: true, Entries: entries}
 	tree := newMagnetTree(child, entries)
-	if err := errors.Join(tree.create(entries), partialfile.SyncRoot(root)); err != nil {
+	if err := errors.Join(tree.create(entries, space), partialfile.SyncRoot(root)); err != nil {
 		_ = tree.Close()
 		_ = removeMagnetObject(context.Background(), root, stage)
 		return nil, nil, false, err
@@ -59,10 +68,10 @@ func openMagnetDirectoryStage(root *os.Root, stage *download.MagnetObject, manif
 	return directoryStorage(manifest, tree, entries, true), stage, true, nil
 }
 
-func directoryStorage(manifest magnet.Manifest, tree *magnetTree, entries []download.MagnetEntry, fresh bool) magnet.StagedPayload {
+func directoryStorage(manifest magnet.Manifest, tree *magnetTree, entries []download.MagnetEntry, untouched bool) magnet.StagedPayload {
 	return magnet.NewDirectoryStorage(manifest, tree.openFile, func() error {
 		return tree.sync(entries)
-	}, tree.Close, !fresh)
+	}, tree.Close, !untouched)
 }
 
 func sameMagnetEntries(a, b []download.MagnetEntry) bool {
@@ -187,6 +196,7 @@ func sealMagnetDirectory(ctx context.Context, root *os.Root, stage *download.Mag
 			if err != nil {
 				return err
 			}
+			diskspace.Seal(f)
 			if err := quarantine.MarkRooted(parent, f, leaf, source); err != nil {
 				return err
 			}

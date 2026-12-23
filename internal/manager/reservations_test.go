@@ -104,22 +104,18 @@ func clashes(a, b string) bool {
 	return false
 }
 
-func reservationsClash(a, b string) bool {
+func reservationsClash(f *folders, a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
 	overlaps := func(a, b string) bool {
 		return clashes(a, b) || within(a, b) || within(b, a)
 	}
-	return overlaps(a, b) || overlaps(reservationPath(a), reservationPath(b))
+	return overlaps(a, b) || overlaps(reservationPath(f, a), reservationPath(f, b))
 }
 
-func reservationPath(path string) string {
-	parent, err := resolveExisting(filepath.Dir(path))
-	if err != nil {
-		return path
-	}
-	return filepath.Join(parent, filepath.Base(path))
+func reservationPath(f *folders, path string) string {
+	return filepath.Join(f.orSelf(filepath.Dir(path)), filepath.Base(path))
 }
 
 func TestReservationsMatchBruteForce(t *testing.T) {
@@ -147,9 +143,9 @@ func TestReservationsMatchBruteForce(t *testing.T) {
 		{ID: "t4", Destination: filepath.Join(nestedDir, "deep.bin")},
 		{ID: "t5", Destination: filepath.Join(otherDir, "doc.pdf")},
 	}
-	reserved := newReservations()
+	f, reserved := new(folders), newReservations()
 	for _, e := range entries {
-		reserved.set(e.ID, e.Destination, resolveDir)
+		reserved.set(e.ID, e.Destination, f)
 	}
 
 	candidates := []string{
@@ -178,12 +174,12 @@ func TestReservationsMatchBruteForce(t *testing.T) {
 		for _, cand := range candidates {
 			want := ""
 			for _, e := range entries {
-				if e.ID != exclude && reservationsClash(e.Destination, cand) {
+				if e.ID != exclude && reservationsClash(f, e.Destination, cand) {
 					want = e.ID
 					break
 				}
 			}
-			got := reserved.owner(cand, resolveDir(filepath.Dir(cand)), exclude)
+			got := reserved.owner(cand, new(folders).orSelf(filepath.Dir(cand)), exclude)
 			if (want != "") != (got != "") {
 				t.Errorf("owner(%q, exclude=%q) = %q, brute force = %q", cand, exclude, got, want)
 			}
@@ -206,7 +202,7 @@ func TestReservationsMatchBruteForce(t *testing.T) {
 				if e.ID == exclude {
 					continue
 				}
-				reserved := reservationPath(e.Destination)
+				reserved := reservationPath(f, e.Destination)
 				if samePath(reserved, d) || within(reserved, d) {
 					want = true
 					break

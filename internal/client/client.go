@@ -17,6 +17,9 @@ import (
 	"github.com/amemiya02/nimget/internal/settings"
 )
 
+// ErrNoReply means that a command was sent and nobody knows what became of it.
+var ErrNoReply = errors.New("the service gave no usable answer")
+
 type Client struct {
 	baseURL string
 	token   string
@@ -44,6 +47,23 @@ func (c *Client) Add(ctx context.Context, req download.Request) (download.Item, 
 		return download.Item{}, err
 	}
 	return item, nil
+}
+
+// AddAll queues reqs in their order and returns an item for each. A refused one
+// has no ID.
+func (c *Client) AddAll(ctx context.Context, reqs []download.Request) ([]download.Item, error) {
+	var results []struct{ Item download.Item }
+	if err := c.do(ctx, http.MethodPost, "/v1/downloads:batch", reqs, http.StatusOK, &results); err != nil {
+		return nil, err
+	}
+	if len(results) != len(reqs) {
+		return nil, fmt.Errorf("%w: it reported %d of %d downloads", ErrNoReply, len(results), len(reqs))
+	}
+	items := make([]download.Item, len(results))
+	for i, result := range results {
+		items[i] = result.Item
+	}
+	return items, nil
 }
 
 func (c *Client) Update(ctx context.Context, id string, patch download.Patch) error {
@@ -102,7 +122,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, wantStat
 		return fmt.Errorf("no nimget service at %s (%w); start it with 'nimget service' or open the desktop app", c.baseURL, op.Err)
 	}
 	if err != nil {
-		return fmt.Errorf("request service: %w", err)
+		return fmt.Errorf("%w: %w", ErrNoReply, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != wantStatus {
@@ -113,11 +133,14 @@ func (c *Client) do(ctx context.Context, method, path string, body any, wantStat
 		if json.Unmarshal(data, &reply) == nil && reply.Error.Message != "" {
 			return fmt.Errorf("%s (%s, %s)", reply.Error.Message, resp.Status, reply.Error.Code)
 		}
+		if resp.StatusCode == http.StatusNotFound {
+			return errors.New("the running NimGet does not know this command; restart it to finish its update")
+		}
 		return fmt.Errorf("service returned HTTP %s: %s", resp.Status, strings.TrimSpace(string(data)))
 	}
 	if output != nil {
 		if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
-			return fmt.Errorf("decode service response: %w", err)
+			return fmt.Errorf("%w: %w", ErrNoReply, err)
 		}
 	}
 	return nil

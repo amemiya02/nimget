@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/amemiya02/nimget/internal/netproxy"
 	"github.com/amemiya02/nimget/internal/service"
 	"github.com/amemiya02/nimget/internal/settings"
+	"github.com/spf13/cobra"
 )
 
 const mainEnv = "NIMGET_TEST_RUN_MAIN"
@@ -537,4 +539,95 @@ func TestQueueCommandsKeepSourceCredentialsOutOfSharedOutput(t *testing.T) {
 		t.Fatalf("partial import result = %q, %v", output, err)
 	}
 	assertSafe(output)
+}
+
+// A call that fails halfway used to hide which entries were refused before it.
+func TestBatchAccountsForEveryEntryWhenACallFails(t *testing.T) {
+	const total = 1200
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqs []download.Request
+		if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil {
+			t.Error(err)
+		}
+		if calls++; calls == 2 {
+			panic(http.ErrAbortHandler) // the connection breaks
+		}
+		results := make([]map[string]any, len(reqs))
+		for i, req := range reqs {
+			if strings.HasSuffix(req.URL, "/7") {
+				results[i] = map[string]any{"error": map[string]string{"code": "INVALID_REQUEST"}}
+			} else {
+				results[i] = map[string]any{"item": download.Item{ID: "id", URL: req.URL}}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(results)
+	}))
+	defer server.Close()
+	reqs := make([]download.Request, total)
+	for i := range reqs {
+		reqs[i].URL = fmt.Sprintf("https://example.test/%d", i+1)
+	}
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetErr(&stderr)
+	added := 0
+	err := addAll(cmd, client.New(server.URL, "token", nil), reqs, map[int]bool{2: true}, func(item download.Item) error {
+		if item.URL == reqs[2].URL {
+			t.Error("a skipped entry was sent")
+		}
+		added++
+		return nil
+	})
+	if !errors.Is(err, client.ErrNoReply) || added != 499 {
+		t.Errorf("added %d, err %v", added, err)
+	}
+	want := "Entries 502-1001: May have been added. Check the queue before adding them again.\n" +
+		"Entries 1002-1200: Not sent.\n" +
+		"Entry 3: Check the link, destination, and download options.\n" +
+		"Entry 7: Check the link, destination, and download options.\n"
+	if stderr.String() != want {
+		t.Errorf("reported:\n%s", &stderr)
+	}
+}
+
+func TestBatchSplitsByEntriesAndSize(t *testing.T) {
+	var calls []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 16<<20 {
+			t.Errorf("a call of %d bytes is over the limit of the service", r.ContentLength)
+		}
+		var reqs []download.Request
+		if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil {
+			t.Error(err)
+		}
+		calls = append(calls, len(reqs))
+		if len(calls) == 3 {
+			w.WriteHeader(http.StatusServiceUnavailable) // it did nothing
+			return
+		}
+		results := make([]map[string]any, len(reqs))
+		for i := range reqs {
+			results[i] = map[string]any{"item": download.Item{ID: "id"}}
+		}
+		_ = json.NewEncoder(w).Encode(results)
+	}))
+	defer server.Close()
+	reqs := make([]download.Request, 12)
+	for i := range reqs {
+		reqs[i] = download.Request{URL: "https://example.test/", Headers: map[string]string{"Cookie": strings.Repeat("x", 2<<20)}}
+	}
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetErr(&stderr)
+	added := 0
+	err := addAll(cmd, client.New(server.URL, "token", nil), reqs, map[int]bool{8: true}, func(download.Item) error { added++; return nil })
+	if err == nil || !slices.Equal(calls, []int{3, 3, 3}) || added != 6 {
+		t.Errorf("calls of %v requests, %d added, %v", calls, added, err)
+	}
+	if want := "Entries 7-8, 10-12: Not sent.\nEntry 9: Check the link, destination, and download options.\n"; stderr.String() != want {
+		t.Errorf("reported:\n%s", &stderr)
+	}
 }

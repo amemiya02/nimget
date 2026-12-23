@@ -8,11 +8,50 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
+// folders resolves the symlinks in folders, each folder once, for the length of
+// one command. A download's destination is checked anew when it starts.
+type folders struct {
+	mu   sync.Mutex // not held while a folder, perhaps on a slow share, is read
+	real map[string]func() (string, error)
+}
+
+func (f *folders) resolve(dir string) (string, error) {
+	f.mu.Lock()
+	real := f.real[dir]
+	if real == nil {
+		if f.real == nil {
+			f.real = make(map[string]func() (string, error))
+		}
+		real = sync.OnceValues(func() (string, error) { return resolveExisting(dir) })
+		f.real[dir] = real
+	}
+	f.mu.Unlock()
+	return real()
+}
+
+// orSelf is resolve, except that an unresolvable folder stands for itself.
+func (f *folders) orSelf(dir string) string {
+	if real, err := f.resolve(dir); err == nil {
+		return real
+	}
+	return dir
+}
+
+// file resolves the path of a file that usually does not exist yet.
+func (f *folders) file(path string) (string, error) {
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return resolveExisting(path)
+	}
+	dir, err := f.resolve(filepath.Dir(path))
+	return filepath.Join(dir, filepath.Base(path)), err
+}
+
 // resolveRoots returns the absolute, symlink-resolved download roots.
-func resolveRoots(roots []string) ([]string, error) {
+func (f *folders) resolveRoots(roots []string) ([]string, error) {
 	if len(roots) == 0 {
 		return nil, errors.New("at least one download root is required")
 	}
@@ -22,7 +61,7 @@ func resolveRoots(roots []string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("resolve download root %q: %w", root, err)
 		}
-		real, err := resolveExisting(abs)
+		real, err := f.resolve(abs)
 		if err != nil {
 			return nil, fmt.Errorf("resolve download root %q: %w", root, err)
 		}
@@ -34,7 +73,7 @@ func resolveRoots(roots []string) ([]string, error) {
 // confine validates that destination resolves, after following symlinks in
 // its existing ancestors, to a file inside one of roots and outside known
 // autostart locations. It returns the cleaned destination.
-func confine(roots []string, destination string) (string, error) {
+func (f *folders) confine(roots []string, destination string) (string, error) {
 	if destination == "" {
 		return "", errors.New("destination is required")
 	}
@@ -52,7 +91,7 @@ func confine(roots []string, destination string) (string, error) {
 			}
 		}
 	}
-	real, err := resolveExisting(destination)
+	real, err := f.file(destination)
 	if err != nil {
 		return "", fmt.Errorf("resolve destination: %w", err)
 	}

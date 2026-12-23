@@ -152,9 +152,6 @@ func main() {
 		compareClients(src, *nimget, *aria, *curl, *baseline, *conns, *ariaConns, *rounds)
 		return
 	}
-	if *gate && !hasPeakRSS {
-		check(fmt.Errorf("the performance gate requires peak RSS measurements, which are unavailable on this platform"))
-	}
 
 	dir := os.TempDir()
 
@@ -185,12 +182,8 @@ func main() {
 	fmt.Println("| run | MiB/s | wall | CPU | cores at 1 Gbps | max RSS | correct |")
 	fmt.Println("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
 	for _, r := range rows {
-		rss := "unavailable"
-		if hasPeakRSS {
-			rss = fmt.Sprintf("%.1f MB", float64(r.maxRSS)/1e6)
-		}
-		fmt.Printf("| %s | %.1f | %.2fs | %.2fs | %.2f | %s | %v |\n",
-			r.name, r.mbps(), r.wall.Seconds(), r.cpu.Seconds(), r.coresAt1Gbps(), rss, r.correct)
+		fmt.Printf("| %s | %.1f | %.2fs | %.2fs | %.2f | %.1f MB | %v |\n",
+			r.name, r.mbps(), r.wall.Seconds(), r.cpu.Seconds(), r.coresAt1Gbps(), float64(r.maxRSS)/1e6, r.correct)
 	}
 
 	var failures []string
@@ -212,15 +205,11 @@ func main() {
 			fmt.Printf("\nnimget throughput is %.0f%% of aria2c\n", ratio*100)
 		}
 	}
-	label := "performance gate"
-	if !hasPeakRSS {
-		label = "available performance checks"
-	}
 	if len(failures) == 0 {
-		fmt.Printf("\n%s: PASS\n", label)
+		fmt.Println("\nperformance gate: PASS")
 		return
 	}
-	fmt.Printf("\n%s: FAIL\n", label)
+	fmt.Println("\nperformance gate: FAIL")
 	for _, f := range failures {
 		fmt.Println("-", f)
 	}
@@ -531,17 +520,38 @@ func measure(name string, src source, dir string, command func(string) *exec.Cmd
 	cmd := command(out)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	warmUp(cmd.Path)
 	began := time.Now()
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return result{}, fmt.Errorf("start %s: %w", name, err)
+	}
+	peakRSS, watchErr := watchRSS(cmd)
+	err = cmd.Wait()
+	wall := time.Since(began)
+	if err != nil {
 		return result{}, fmt.Errorf("%s failed: %w\n%s", name, err, stderr.String())
 	}
-	r := result{
-		name: name, wall: time.Since(began), bytes: src.size,
-		cpu:    cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime(),
-		maxRSS: peakRSS(cmd.ProcessState),
+	if watchErr != nil {
+		return result{}, watchErr
+	}
+	r := result{name: name, wall: wall, bytes: src.size, cpu: cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()}
+	if r.maxRSS, err = peakRSS(); err != nil {
+		return result{}, err
 	}
 	r.correct = fileSum(out) == src.sum
 	return r, nil
+}
+
+var warm = map[string]bool{}
+
+// warmUp starts a program once before it is timed. The first start reads it
+// from disk, and a virus scanner checks a new one: seconds that say nothing
+// about the download.
+func warmUp(path string) {
+	if !warm[path] {
+		warm[path] = true
+		_ = exec.Command(path, "--version").Run() // only the start matters
+	}
 }
 
 // fileSum streams the file: reading it whole would grow this process, and on

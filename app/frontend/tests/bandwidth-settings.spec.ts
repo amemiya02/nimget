@@ -9,7 +9,6 @@ test("edits the shared magnet upload limit alongside the download limit", async 
   let saves = 0;
   await mockDesktop(page, {
     Settings: () => stored,
-    WhenDone: () => "",
     SaveSettings: (next) => {
       saves++;
       return (stored = next);

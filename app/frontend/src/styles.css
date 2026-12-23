@@ -25,7 +25,6 @@
   --danger-fill: #b92c2c;
   --danger-tint: #fbeceb;
   --warn: #8a5200;
-  --warn-tint: #fbf1e0;
   --dim: rgb(19 26 36 / 0.4);
   --shadow-menu: 0 6px 20px rgb(19 26 36 / 0.14);
   --shadow-dialog: 0 16px 48px rgb(19 26 36 / 0.22);
@@ -55,7 +54,6 @@
   --danger-fill: #b73a34;
   --danger-tint: #3a2020;
   --warn: #e9b04f;
-  --warn-tint: #33291a;
   --dim: rgb(0 0 0 / 0.55);
   --shadow-menu: 0 6px 20px rgb(0 0 0 / 0.45);
   --shadow-dialog: 0 16px 48px rgb(0 0 0 / 0.6);
@@ -145,7 +143,7 @@ input, textarea { user-select: text; caret-color: var(--accent-ink); }
 textarea { display: block; resize: vertical; min-height: 72px; }
 :is(input, textarea)::placeholder { color: var(--ink-3); opacity: 1; }
 :is(input, select, textarea):focus-visible, .search:focus-within { outline-offset: -1px; }
-:is(input, select, textarea):disabled { opacity: 0.45; }
+:is(input, select, textarea):is(:disabled, [readonly]) { opacity: 0.45; }
 [aria-invalid="true"] { border-color: var(--danger); }
 select {
   appearance: none; padding-right: 28px; cursor: default;
@@ -222,6 +220,7 @@ html.mac .brand { margin-top: 24px; } /* below the window buttons */
 .sparkline { display: block; width: 100%; height: 32px; margin: 4px 0; }
 .sparkline polygon { fill: var(--accent-tint); }
 .sparkline polyline { fill: none; stroke: var(--accent-ink); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.when-done { flex: none; display: flex; align-items: center; gap: 8px; margin: -4px 0; padding-left: 8px; font-size: 12px; color: var(--warn); white-space: nowrap; }
 @media (max-height: 599px) {
   .speed { flex-direction: row; align-items: baseline; justify-content: space-between; gap: 8px; white-space: nowrap; }
   .speed .speed-value { font-size: 13px; line-height: 20px; }
@@ -243,13 +242,14 @@ html.mac .brand { margin-top: 24px; } /* below the window buttons */
 
 /* ---------- list ---------- */
 
+/* TaskList.tsx sets the height of the head, the groups and the rows, because it places them. */
 .list { flex: 1; min-height: 0; overflow-y: auto; container: list / inline-size; scroll-padding: 68px 0 8px; }
 .list-head, .row {
-  display: grid; align-items: center; column-gap: 12px; padding: 0 16px;
-  grid-template-columns: 28px minmax(0, 720px) minmax(140px, 1fr) 84px 104px 72px;
+  display: grid; align-items: center; column-gap: 16px; padding: 0 16px;
+  grid-template-columns: 28px minmax(0, 3fr) minmax(180px, 2fr) 84px;
 }
 .list-head {
-  position: sticky; top: 0; z-index: 3; height: 36px;
+  position: sticky; top: 0; z-index: 3;
   background: var(--page); border-block: 1px solid var(--line); font-size: 12px; color: var(--ink-3);
 }
 .list-head.selecting { display: flex; }
@@ -260,42 +260,41 @@ html.mac .brand { margin-top: 24px; } /* below the window buttons */
 .bulk-bar button:last-child { color: var(--accent-ink); }
 
 .group {
-  position: sticky; top: 36px; z-index: 2; display: flex; align-items: center; height: 28px; padding: 0 16px 0 22px;
+  position: sticky; top: 36px; z-index: 2; display: flex; align-items: center; padding: 0 16px 0 22px;
   background: var(--page); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--ink-2);
 }
 .group h2 { font-weight: 550; }
 .group span { margin-left: 4px; font-weight: 400; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 
-.row {
-  position: relative; height: 48px; background: var(--page); border-bottom: 1px solid var(--line);
-  content-visibility: auto; contain-intrinsic-height: 48px;
-}
+.row { position: relative; background: var(--page); border-bottom: 1px solid var(--line); }
+.row.live { grid-template-rows: 38px 21px; align-items: start; }
+.row.live > * { align-self: center; }
+.row.live .row-check { padding-bottom: 21px; }
 .row:hover { background: var(--hover); }
 .row.on { background: var(--selected); }
 .row:focus-visible { outline-offset: -2px; }
-.row-check { display: grid; place-items: center; height: 100%; }
+.row-check { grid-row: 1 / -1; display: grid; place-items: center; height: 100%; }
 .row-file { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .row-file > svg { color: var(--ink-3); }
-.row-text { flex: 1; min-width: 0; }
-.row-title { display: flex; align-items: baseline; gap: 8px; }
 .name { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .priority { flex: none; font-size: 11px; color: var(--ink-2); }
-.note { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.note.danger-text { color: var(--danger); }
-.note svg { vertical-align: -2px; margin-right: 4px; }
+.note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.note svg { vertical-align: -2px; margin-right: 6px; }
 .note > span:not(.sr-only) + span::before { content: " · "; color: var(--ink-3); }
+.note.failed { grid-column: 3 / -1; } /* the reason is longer than any other note, and more useful than the size */
+.rate { font-weight: 550; }
 .narrow { display: none; }
 .quiet { color: var(--ink-2); }
 
-.row-progress { display: flex; align-items: center; gap: 8px; }
-.row-progress .num { width: 32px; flex: none; font-size: 12px; color: var(--ink-2); }
+/* The bar of a running download starts below its name and ends below its size. */
+.row-progress { grid-area: 2 / 2 / auto / -1; justify-self: stretch; display: flex; align-items: center; gap: 12px; padding: 0 0 6px 28px; }
+.row-progress .num { flex: none; min-width: 32px; font-size: 12px; color: var(--ink-2); }
 progress {
-  --fill: var(--ink-3);
+  --fill: var(--accent-ink);
   --sweep: 1.4s;
   appearance: none; display: block; flex: 1; min-width: 0; height: 4px; border: 0; border-radius: 2px;
   background: var(--line); overflow: clip; container-type: inline-size;
 }
-progress.running { --fill: var(--accent-ink); }
 progress::-webkit-progress-bar { background: transparent; }
 progress::-webkit-progress-value { background: var(--fill); border-radius: 2px; animation: var(--indeterminate, none); }
 progress::-moz-progress-bar { background: var(--fill); animation: var(--indeterminate, none); }
@@ -306,21 +305,22 @@ progress:indeterminate { --indeterminate: sweep var(--sweep) infinite linear; }
   to { inline-size: 32%; translate: 100cqi; }
 }
 
-/* The actions cover the time and the size, so their background is the row's. They leave the
+/* The actions cover the size, so their background is the row's. They leave the
    row's focus outline free. */
 .row-actions {
-  position: absolute; inset: 2px 16px 2px auto; width: 188px; display: flex; align-items: center; justify-content: flex-end;
+  position: absolute; inset: 2px 16px auto auto; height: 38px; padding-left: 8px; display: flex; align-items: center;
   background: inherit; opacity: 0; pointer-events: none;
 }
-.row:is(:hover, :focus-within, .on) .row-actions { opacity: 1; pointer-events: auto; }
+.row:is(:hover, :focus-within, [aria-current]) .row-actions { opacity: 1; pointer-events: auto; }
 .row-actions button { width: 32px; }
 .row.on .row-actions button:hover { background: var(--page); }
 
 @container list (max-width: 719px) {
-  .list-head, .row { grid-template-columns: 28px minmax(0, 1fr) 96px 64px; column-gap: 8px; }
+  .list-head, .row { grid-template-columns: 28px minmax(0, 1fr) 190px 64px; column-gap: 12px; }
   .wide { display: none; }
   .narrow { display: inline; }
-  .row-actions { position: static; width: auto; opacity: 1; pointer-events: auto; }
+  .note.failed { grid-column: 3; }
+  .row-actions { opacity: 1; pointer-events: auto; background: none; }
 }
 
 .skeleton { padding-top: 36px; animation: fade var(--entry) 150ms backwards; }
@@ -348,13 +348,14 @@ progress:indeterminate { --indeterminate: sweep var(--sweep) infinite linear; }
   background: var(--raised); border: 1px solid var(--line); border-radius: var(--r-dialog); box-shadow: var(--shadow-menu);
   animation: fade var(--state);
 }
-.menu button { width: 100%; justify-content: flex-start; padding: 0 8px; border: 0; background: transparent; font-weight: 400; }
+.menu button { display: flex; width: 100%; justify-content: flex-start; padding: 0 8px; border: 0; background: transparent; font-weight: 400; text-align: left; }
 .menu button:is(:hover, :focus) { background: var(--selected); }
 .menu button:focus-visible { outline-offset: -2px; }
 .menu svg { color: var(--ink-2); }
 .menu .destructive, .menu .destructive svg { color: var(--danger); }
 .menu .destructive:is(:hover, :focus) { background: var(--danger-tint); }
 .menu-sep { height: 1px; margin: 4px 0; background: var(--line); }
+.menu-title { padding: 4px 8px; font-size: 12px; color: var(--ink-3); }
 
 /* The padding leaves room for the shadows. The stack scrolls before it reaches the header. */
 .notices {
@@ -410,9 +411,11 @@ progress:indeterminate { --indeterminate: sweep var(--sweep) infinite linear; }
 .disclosure[aria-expanded="true"] svg { rotate: 90deg; }
 .dot { width: 6px; height: 6px; border-radius: 3px; background: var(--accent-ink); }
 
-.batch-results li, .problems li, .pairing-row { padding: 12px 0; border-top: 1px solid var(--line); }
-.batch-results li:first-child, .problems li:first-child { padding-top: 0; border-top: 0; }
-.batch-results strong, .problems strong { font-weight: 550; overflow-wrap: anywhere; }
+.batch-progress { display: grid; gap: 8px; font-variant-numeric: tabular-nums; }
+
+.problems li, .pairing-row { padding: 12px 0; border-top: 1px solid var(--line); }
+.problems li:first-child { padding-top: 0; border-top: 0; }
+.problems strong { font-weight: 550; overflow-wrap: anywhere; }
 .problems li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
 .problems p { grid-column: 1 / -1; color: var(--ink-2); }
 
@@ -432,8 +435,6 @@ progress:indeterminate { --indeterminate: sweep var(--sweep) infinite linear; }
 .set-control { flex: none; }
 .set-control > :is(input, select) { width: 192px; }
 .set-control > input[type="number"] { width: 72px; }
-.more-settings > summary { padding: 12px 0; color: var(--ink-2); border-bottom: 1px solid var(--line); }
-.more-settings > .set-row { padding-left: 16px; }
 .settings-release { display: grid; justify-items: start; gap: 8px; padding: 12px 0; }
 .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 16px 0 8px; }
 .section-head h3 { font-weight: 550; }

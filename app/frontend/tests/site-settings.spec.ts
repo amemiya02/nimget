@@ -22,7 +22,6 @@ test("edits existing site settings and preserves untouched settings across save 
   let stored: unknown = initial;
   await mockDesktop(page, {
     Settings: () => stored,
-    WhenDone: () => "",
     SaveSettings: (next) => (stored = next),
   });
   await page.goto("/");
@@ -46,7 +45,6 @@ test("edits existing site settings and preserves untouched settings across save 
 test("validates site fields and keeps entered settings after the service rejects a save", async ({ page }) => {
   const saves: unknown[] = [];
   await mockDesktop(page, {
-    WhenDone: () => "",
     SaveSettings: (next) => {
       saves.push(next);
       if (saves.length === 1) throw new Error("Could not write settings to disk");
@@ -106,7 +104,6 @@ test("edits rules in Chinese with the dark theme and checks a renamed site's sav
       { host: "old.test", password: "********", headers: { "X-Retired": "one" } },
       { host: "remove.test" },
     ] }),
-    WhenDone: () => "",
     SaveSettings: (next) => {
       saves.push(next);
       return next;

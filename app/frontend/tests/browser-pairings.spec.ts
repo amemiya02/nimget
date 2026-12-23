@@ -12,7 +12,6 @@ test("saves automatic extension connection with the other settings", async ({ pa
   let stored: unknown = { connections: 8, schedule: {}, desktop: { language: "en" }, extensions: { autoConnect: true } };
   await mockDesktop(page, {
     Settings: () => stored,
-    WhenDone: () => "",
     SaveSettings: (next) => (stored = next),
     ExtensionPairings: () => [],
   });
@@ -34,7 +33,6 @@ test("deletes only ended pairings", async ({ page }) => {
   ];
   const deleted: string[] = [];
   await mockDesktop(page, {
-    WhenDone: () => "",
     ExtensionPairings: () => records,
     DeleteExtensionPairing: (id) => {
       deleted.push(id as string);

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/amemiya02/nimget/internal/diskspace"
 	"github.com/amemiya02/nimget/internal/logging"
 	"github.com/amemiya02/nimget/internal/partialfile"
 	"github.com/amemiya02/nimget/internal/transfer"
@@ -25,7 +26,6 @@ var (
 )
 
 const (
-	freeSpaceMargin = 64 << 20
 	// A connection slower than slowFraction of the average, sampled for at
 	// least slowMinAge, is replaced.
 	slowFraction = 0.3
@@ -114,6 +114,16 @@ func (j *job) ranged(ctx context.Context, info probeInfo) (*os.File, error) {
 	}()
 	j.progress.total.Store(info.size)
 	j.progress.completed.Store(info.size - totalSize(remaining))
+	release, err := j.claimSpace(f, info.size)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := diskspace.Allocate(f, info.size); err != nil {
+		release() // other claims must not measure a closed file
+		j.dropEmpty(f)
+		return nil, fmt.Errorf("size partial file: %w", err)
+	}
 
 	r := &rangedRun{
 		job: j, info: info, want: want, file: f,
@@ -173,8 +183,8 @@ func (j *job) ranged(ctx context.Context, info probeInfo) (*os.File, error) {
 	return f, nil
 }
 
-// openPart resumes a compatible checkpoint or creates a preallocated .part
-// file. Workers write through this same validated handle.
+// openPart resumes a compatible checkpoint or creates an empty .part file.
+// Workers write through this same validated handle.
 func (j *job) openPart(ctx context.Context, source probeInfo, want *checkpoint) (*os.File, []interval, error) {
 	validateSource := j.engine.cfg.ValidateSource
 	f, cp, err := loadPartial(j.part, j.meta, j.identity, j.url)
@@ -219,19 +229,11 @@ func (j *job) openPart(ctx context.Context, source probeInfo, want *checkpoint) 
 	if err := j.startOver(); err != nil {
 		return nil, nil, err
 	}
-	if err := j.checkFreeSpace(want.Size); err != nil {
-		return nil, nil, err
-	}
 	remaining := []interval{{0, want.Size}}
 	want.Remaining = remaining
 	f, want.FileID, err = j.createPartial(*want)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create partial file: %w", err)
-	}
-	if err := preallocate(f, want.Size); err != nil {
-		_ = f.Close()
-		_ = j.discard()
-		return nil, nil, err
 	}
 	return f, remaining, nil
 }

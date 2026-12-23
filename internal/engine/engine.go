@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -21,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/amemiya02/nimget/internal/diskspace"
 	"github.com/amemiya02/nimget/internal/download"
 	"github.com/amemiya02/nimget/internal/hls"
 	"github.com/amemiya02/nimget/internal/httporigin"
@@ -37,7 +37,6 @@ var (
 	ErrRangeUnsupported  = errors.New("remote server stopped honoring range requests")
 	ErrLocked            = errors.New("destination is locked by another download")
 	ErrStalled           = download.ErrStalled
-	ErrInsufficientSpace = download.ErrDiskSpace
 )
 
 const (
@@ -326,20 +325,35 @@ func (j *job) sameFile(info *probeInfo) error {
 	return nil
 }
 
-func (j *job) checkFreeSpace(size int64) error {
-	if size < 0 || size > math.MaxInt64-freeSpaceMargin {
-		return fmt.Errorf("%w: size %d exceeds addressable free space", ErrInsufficientSpace, size)
+// claimSpace reserves disk space for what f still needs to hold size bytes,
+// until the transfer ends.
+func (j *job) claimSpace(f *os.File, size int64) (release func(), err error) {
+	release, err = diskspace.Claim(filepath.Dir(j.part), func() int64 {
+		return min(diskspace.Missing(f, size), size-j.progress.completed.Load())
+	})
+	if err != nil {
+		j.dropEmpty(f)
 	}
-	if free, err := freeSpace(filepath.Dir(j.part)); err == nil && free < size+freeSpaceMargin {
-		return fmt.Errorf("%w: need %d bytes plus margin, %d available", ErrInsufficientSpace, size, free)
+	return release, err
+}
+
+// dropEmpty closes a partial file that cannot be used, and removes it unless it
+// holds saved bytes.
+func (j *job) dropEmpty(f *os.File) {
+	_ = f.Close()
+	if j.progress.completed.Load() == 0 {
+		_ = j.discard()
 	}
-	return nil
 }
 
 // startOver makes way for a new partial file. Where the source must be
 // validated, only the user may give up saved bytes.
 func (j *job) startOver() error {
-	return removePartial(j.part, j.meta, j.identity, j.engine.cfg.ValidateSource)
+	if err := removePartial(j.part, j.meta, j.identity, j.engine.cfg.ValidateSource); err != nil {
+		return err
+	}
+	j.progress.completed.Store(0)
+	return nil
 }
 
 func (j *job) discard() error {
@@ -435,6 +449,7 @@ func (j *job) commit(f *os.File, inlineDigest []byte) error {
 			return verifyErr
 		}
 	}
+	diskspace.Seal(f)
 	if err := errors.Join(f.Chmod(transfer.FileMode), f.Close()); err != nil {
 		return fmt.Errorf("finalize completed file: %w", err)
 	}
@@ -467,20 +482,26 @@ func isDASHManifest(contentType, rawURL string) bool {
 	return err == nil && strings.EqualFold(filepath.Ext(u.Path), ".mpd")
 }
 
+// probe asks the server about a file. If ctx ends first, the error also tells
+// what the last attempt met.
 func (e *Engine) probe(ctx context.Context, rawURL string, stream *singleStream) (probeInfo, error) {
 	var last *transfer.AttemptError
 	for attempt := 0; attempt < e.cfg.MaxAttempts; attempt++ {
 		if last != nil {
+			wait := transfer.ParseRetryAfter(last.RetryAfter, time.Now())
+			if end, ok := ctx.Deadline(); ok && min(wait, transfer.MaxRetryAfter) > time.Until(end) {
+				break
+			}
 			if err := transfer.SleepBeforeRetry(ctx, attempt-1, last.RetryAfter, e.cfg.BaseBackoff, e.cfg.MaxBackoff); err != nil {
-				return probeInfo{}, err
+				return probeInfo{}, errors.Join(err, last)
 			}
 		}
 		var info probeInfo
 		if info, last = e.probeOnce(ctx, rawURL, stream); last == nil {
 			return info, nil
 		}
-		if ctx.Err() != nil {
-			return probeInfo{}, ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return probeInfo{}, errors.Join(err, last)
 		}
 		if !last.Retryable {
 			break

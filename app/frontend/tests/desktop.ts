@@ -21,6 +21,7 @@ export async function mockDesktop(page: Page, methods: Record<string, Handler> =
     Settings: () => ({ desktop: { language: "en" } }),
     SetLocale: () => null,
     CanConvert: () => false,
+    WhenDone: () => "",
     MissingDownloadFiles: () => ({}),
     List: () => [],
     ...methods,
@@ -33,7 +34,9 @@ export async function mockDesktop(page: Page, methods: Record<string, Handler> =
     const handler = copies ? handlers.SetClipboard : call.object === 0 && call.args && bound.get(call.args.methodID);
     try {
       if (!handler) throw new Error(`Unexpected Wails call ${call.object}/${call.args?.methodID}`);
-      await route.fulfill({ json: (await handler(...(copies ? [call.args?.text] : call.args?.args ?? []))) ?? null });
+      const result = (await handler(...(copies ? [call.args?.text] : call.args?.args ?? []))) ?? null;
+      // Playwright leaves the type out for a falsy json, and the runtime would then read "" as two quotes.
+      await route.fulfill({ contentType: "application/json", body: JSON.stringify(result) });
     } catch (error) {
       await route.fulfill({
         status: 500,

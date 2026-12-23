@@ -102,6 +102,23 @@ func BenchmarkManagerAddLargeQueue(b *testing.B) {
 	}
 }
 
+func BenchmarkManagerAddAll1000(b *testing.B) {
+	reqs := make([]download.Request, 1000)
+	for i := range reqs {
+		reqs[i].URL = fmt.Sprintf("https://example.test/f-%d.bin", i)
+	}
+	for range b.N {
+		b.StopTimer()
+		mgr, _, _ := openSeededManager(b, 2000, 0)
+		b.StartTimer()
+		mgr.AddAll(b.Context(), reqs, func(_ download.Item, err error) {
+			if err != nil {
+				b.Error(err)
+			}
+		})
+	}
+}
+
 func BenchmarkManagerAddNamedCollisionLargeQueue(b *testing.B) {
 	mgr, _, root := openSeededManager(b, 2000, 0)
 	ctx := context.Background()
@@ -202,18 +219,19 @@ func BenchmarkMagnetTreeStageWriteAndCheck(b *testing.B) {
 			b.Fatal(err)
 		}
 		eCopy := append([]download.MagnetEntry(nil), entries...)
-		staged, stage, _, err := openMagnetDirectoryStage(root, nil, manifest, eCopy)
+		space := &magnetSpace{dir: dir, total: manifest.Total, job: new(job)}
+		staged, stage, _, err := openMagnetDirectoryStage(root, nil, manifest, eCopy, space, "")
 		if err != nil {
 			root.Close()
 			b.Fatal(err)
 		}
-		// Simulate writing 256 16KiB chunks across the nested files via tree.openFile
 		tree, err := openMagnetTree(root, stage.Name, stage)
 		if err != nil {
 			staged.Close()
 			root.Close()
 			b.Fatal(err)
 		}
+		// Simulate writing 256 16KiB chunks across the nested files via tree.openFile
 		for i := range 256 {
 			rel := fmt.Sprintf("disc-%02d/sub-%02d/track-%03d.bin", (i%numFiles)/8, (i%numFiles)%4, i%numFiles)
 			f, err := tree.openFile(rel, true)
@@ -232,6 +250,7 @@ func BenchmarkMagnetTreeStageWriteAndCheck(b *testing.B) {
 		tree.Close()
 		_ = staged.Close()
 		root.Close()
+		space.release()
 	}
 }
 
